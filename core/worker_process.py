@@ -19,6 +19,7 @@ import subprocess
 import threading
 import time
 import traceback
+from collections import deque
 from dataclasses import asdict
 from fractions import Fraction
 from pathlib import Path
@@ -27,13 +28,85 @@ from typing import Any
 import cv2
 import numpy as np
 
-from config import CHUNKS_CACHE_DIR, ExportSettings, SwapSettings
+from config import CHUNKS_CACHE_DIR, ExportSettings, MODELS_DIR, SwapSettings
 from core.cache_manager import enforce_cache_policy
 from core.face_swapper import FaceSwapperEngine
 from core.model_manager import get_vram_usage_mb
 from core.preferences import load_preferences
-from core.session_logger import log_error, log_info
-from core.video_exporter import BufferedVideoWriter, detect_video_codec, find_ffmpeg, probe_hw_decoders
+from core.session_logger import log_error, log_info, log_warning
+from core.video_exporter import (
+    BufferedVideoWriter,
+    bt709_decode_filter,
+    detect_video_codec,
+    find_ffmpeg,
+    probe_hw_decoders,
+)
+
+
+def _read_exact_into(stream, buf: np.ndarray) -> bool:
+    """Fill `buf` completely from an unbuffered (`bufsize=0`) Windows pipe stream.
+
+    Mandatory with `bufsize=0`: raw `FileIO.readinto()` returns short reads (4-64 KB)
+    instead of waiting for a full 1080p/4K frame.
+    """
+    mv = memoryview(buf).cast("B")
+    total = len(mv)
+    offset = 0
+    while offset < total:
+        n = stream.readinto(mv[offset:])
+        if not n:
+            return False
+        offset += n
+    return True
+
+
+def _probe_video_meta(video_path: str) -> tuple[int, int, float, str, int]:
+    """Read (width, height, fps, fps_str, total_frames) via PyAV (falls back to OpenCV)."""
+    try:
+        import av
+        with av.open(video_path) as c:
+            s = c.streams.video[0]
+            w = int(s.codec_context.width)
+            h = int(s.codec_context.height)
+            rate = s.average_rate or s.base_rate
+            if rate and float(rate) > 0:
+                fps = float(rate)
+                fps_str = f"{rate.numerator}/{rate.denominator}"
+            else:
+                fps = 30.0
+                fps_str = "30/1"
+            total = int(s.frames or 0)
+            if total <= 0 and c.duration is not None:
+                total = max(1, int(round((float(c.duration) / av.time_base) * fps)))
+            # Apply rotation swap to reported dimensions (ffmpeg autorotates output)
+            rot = 0
+            for key in ("rotate", "rotation"):
+                v = (s.metadata or {}).get(key)
+                if v is not None:
+                    rot = int(float(v)) % 360
+                    break
+            if rot in (90, 270):
+                w, h = h, w
+            if w > 0 and h > 0 and total > 0:
+                return w, h, fps, fps_str, total
+    except Exception:
+        pass
+    cap = cv2.VideoCapture(video_path)
+    try:
+        if not cap.isOpened():
+            raise RuntimeError(f"Could not open target video: {video_path}")
+        total = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        fps = float(cap.get(cv2.CAP_PROP_FPS)) or 30.0
+        frac = Fraction(fps).limit_denominator(1001)
+        return (
+            int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+            int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
+            fps,
+            f"{frac.numerator}/{frac.denominator}",
+            total,
+        )
+    finally:
+        cap.release()
 
 
 class ExportRateTracker:
@@ -75,6 +148,19 @@ class ExportRateTracker:
         }
 
 
+def _model_fingerprints() -> dict[str, list[int]]:
+    """Cheap size+mtime fingerprints so stale chunks are invalidated when models change."""
+    out: dict[str, list[int]] = {}
+    if MODELS_DIR.is_dir():
+        for p in sorted(MODELS_DIR.glob("*.onnx")):
+            try:
+                st = p.stat()
+                out[p.name] = [int(st.st_size), int(st.st_mtime)]
+            except OSError:
+                continue
+    return out
+
+
 def _job_chunk_dir(source_faces: list[str], target_video: str, start_f: int, end_f: int, swap_dict: dict, exp_dict: dict, chunks_root: Path | None = None) -> Path:
     key_obj = {
         "faces": [str(Path(f).resolve()) for f in source_faces],
@@ -87,6 +173,7 @@ def _job_chunk_dir(source_faces: list[str], target_video: str, start_f: int, end
         "qual": exp_dict.get("quality"),
         "scale": exp_dict.get("output_scale"),
         "chunk_frames": exp_dict.get("chunk_frames", 300),
+        "models": _model_fingerprints(),
     }
     digest = hashlib.sha256(json.dumps(key_obj, sort_keys=True).encode("utf-8")).hexdigest()[:16]
     root = chunks_root if chunks_root is not None else CHUNKS_CACHE_DIR
@@ -155,9 +242,14 @@ class _HwFrameReader:
         height: int,
         fps: float,
         prefs=None,
+        codec_hint: str | None = None,
+        color_vf: list[str] | None = None,
     ):
         self._proc: subprocess.Popen | None = None
         self._frame_bytes = width * height * 3
+        self._first: np.ndarray | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=20)
+        self._stderr_thread: threading.Thread | None = None
         self._w = width
         self._h = height
         self._ok = False
@@ -170,7 +262,10 @@ class _HwFrameReader:
             return
 
         caps = probe_hw_decoders()
-        codec_hint = detect_video_codec(video_path)
+        if codec_hint is None:
+            codec_hint = detect_video_codec(video_path)
+        if color_vf is None:
+            color_vf = bt709_decode_filter(video_path, width, height)
         is_hevc = codec_hint == "hevc"
         want_qsv = True if prefs is None else bool(getattr(prefs, "hw_decode_intel_qsv", True))
         want_nvdec = True if prefs is None else bool(getattr(prefs, "hw_decode_nvidia_nvdec", True))
@@ -186,7 +281,6 @@ class _HwFrameReader:
                 candidates.append(("qsv", "h264_qsv", "QSV"))
             if want_nvdec and caps.get("h264_cuvid"):
                 candidates.append(("cuda", "h264_cuvid", "NVDEC"))
-            # Also probe alternate codec if container header detection was empty
             if not codec_hint:
                 if want_qsv and caps.get("hevc_qsv"):
                     candidates.append(("qsv", "hevc_qsv", "QSV"))
@@ -206,18 +300,47 @@ class _HwFrameReader:
             cmd += ["-i", str(video_path)]
             if precise_seek > 0.0:
                 cmd += ["-ss", f"{precise_seek:.6f}"]
+            vf_parts: list[str] = []
+            if hwaccel == "qsv":
+                # QSV outputs opaque `qsv` surfaces; MUST hwdownload to nv12 before rawvideo/scale.
+                vf_parts.append("hwdownload,format=nv12")
+            if len(color_vf) == 2 and color_vf[0] == "-vf":
+                vf_parts.append(color_vf[1])
+            vf_args = ["-vf", ",".join(vf_parts)] if vf_parts else []
             cmd += [
                 "-frames:v", str(max(1, num_frames)),
+                *vf_args,
                 "-f", "rawvideo", "-pix_fmt", "bgr24",
                 "pipe:1",
             ]
             proc = None
+            err_tail: deque[str] = deque(maxlen=20)
             try:
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=self._frame_bytes * 2)
-                raw = proc.stdout.read(self._frame_bytes) if proc.stdout else b""
-                if len(raw) == self._frame_bytes:
+                # bufsize=0 removes the 50 MB BufferedReader and hidden extra 4K copy;
+                # _read_exact_into() loops to handle Windows pipe short reads safely.
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                def _drain(pipe, tail=err_tail):
+                    try:
+                        for line in iter(pipe.readline, b""):
+                            txt = line.decode("utf-8", errors="replace").rstrip()
+                            if txt:
+                                tail.append(txt)
+                    except Exception:
+                        pass
+                    finally:
+                        try:
+                            pipe.close()
+                        except Exception:
+                            pass
+                eth = threading.Thread(target=_drain, args=(proc.stderr,), daemon=True) if proc.stderr else None
+                if eth is not None:
+                    eth.start()
+                first_buf = np.empty((height, width, 3), dtype=np.uint8)
+                if proc.stdout is not None and _read_exact_into(proc.stdout, first_buf):
                     self._proc = proc
-                    self._first = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+                    self._first = first_buf
+                    self._stderr_tail = err_tail
+                    self._stderr_thread = eth
                     self._ok = True
                     self.decoder_label = label
                     log_info(f"HW decode active: {label}/{dec} ({width}x{height} from frame {start_frame})")
@@ -226,7 +349,12 @@ class _HwFrameReader:
                     proc.stdout.close()
                 proc.terminate()
                 proc.wait(timeout=2)
-            except Exception:
+                if eth is not None:
+                    eth.join(timeout=1)
+                if err_tail:
+                    log_warning(f"HW decode {label}/{dec} failed ({' | '.join(list(err_tail)[-4:])})")
+            except Exception as exc:
+                log_warning(f"HW decode {label}/{dec} exception: {exc}")
                 if proc is not None:
                     try:
                         if proc.stdout:
@@ -238,22 +366,32 @@ class _HwFrameReader:
                         proc.wait(timeout=2)
                     except Exception:
                         pass
+        log_warning("Falling back to CPU OpenCV decode for this segment.")
 
     @property
     def active(self) -> bool:
         return self._ok
 
+    def read_into(self, dst: np.ndarray) -> bool:
+        """Read next frame directly into pre-allocated `dst` buffer (zero-copy)."""
+        if not self._ok or self._proc is None or self._proc.stdout is None:
+            return False
+        if self._first is not None:
+            np.copyto(dst, self._first)
+            self._first = None
+            return True
+        return _read_exact_into(self._proc.stdout, dst)
+
     def read(self) -> tuple[bool, np.ndarray | None]:
         if not self._ok or self._proc is None or self._proc.stdout is None:
             return False, None
         if self._first is not None:
-            f = self._first
-            self._first = None
+            f, self._first = self._first, None
             return True, f
-        raw = self._proc.stdout.read(self._frame_bytes)
-        if len(raw) != self._frame_bytes:
+        frame = np.empty((self._h, self._w, 3), dtype=np.uint8)
+        if not _read_exact_into(self._proc.stdout, frame):
             return False, None
-        return True, np.frombuffer(raw, dtype=np.uint8).reshape((self._h, self._w, 3)).copy()
+        return True, frame
 
     def close(self) -> None:
         if self._proc is not None:
@@ -264,6 +402,8 @@ class _HwFrameReader:
                 self._proc.wait(timeout=2)
             except Exception:
                 pass
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=1)
             self._proc = None
         self._ok = False
 
@@ -275,7 +415,7 @@ _NvdecFrameReader = _HwFrameReader
 def _process_segment(
     engine: FaceSwapperEngine,
     atlas,
-    cap: cv2.VideoCapture,
+    cap: cv2.VideoCapture | None,
     seg_start: int,
     seg_end: int,
     out_file: Path,
@@ -293,17 +433,33 @@ def _process_segment(
     preroll_frames: int = 12,
     video_path: str | None = None,
     prefs=None,
+    codec_hint: str | None = None,
+    color_vf: list[str] | None = None,
+    total_frames: int = 1 << 62,
+    eof_tolerance: int = 3,
 ) -> tuple[bool, int, str]:
-    # Non-encoded pre-roll warm-up prevents tracker / OneEuro / LAB EMA pops at chunk seams!
+    # Only reset temporal state when actually re-reading pre-roll frames (chunk 0 or post-resume);
+    # when running warm consecutive chunks (preroll_frames == 0), preserve smooth temporal state!
+    if preroll_frames > 0:
+        engine.reset_temporal_state()
     roll_start = max(0, seg_start - preroll_frames) if seg_start > 0 else 0
     total_read = max(1, seg_end - roll_start + 1)
 
-    nvdec: _HwFrameReader | None = None
+    hw_reader: _HwFrameReader | None = None
     if video_path:
-        nvdec = _HwFrameReader(video_path, roll_start, total_read, width, height, fps, prefs=prefs)
-        if not nvdec.active:
-            nvdec = None
-    if nvdec is None:
+        hw_reader = _HwFrameReader(
+            video_path, roll_start, total_read, width, height, fps,
+            prefs=prefs, codec_hint=codec_hint, color_vf=color_vf,
+        )
+        if not hw_reader.active:
+            hw_reader = None
+    if hw_reader is None:
+        if cap is None:
+            if not video_path:
+                raise RuntimeError("No video capture source available.")
+            cap = cv2.VideoCapture(video_path)
+            if not cap.isOpened():
+                raise RuntimeError(f"Could not open video for CPU decode fallback: {video_path}")
         cap.set(cv2.CAP_PROP_POS_FRAMES, roll_start)
 
     writer = BufferedVideoWriter(
@@ -319,30 +475,54 @@ def _process_segment(
     )
     enc_label = writer.encoder_label
     dt = 1.0 / fps
-    batch_sz = 4 if getattr(exp_cfg, "batch_export", False) else 1
+    if getattr(exp_cfg, "batch_export", False):
+        log_warning("batch_export is disabled (FaceAtlas yaw SLERP breaks same_latent & wastes ~1.5 GB VRAM); using B=1.")
+    batch_sz = 1
 
     # Tight bounded queue for 16 GB RAM safety (especially important for 4K frames)
     decode_q: queue.Queue = queue.Queue(maxsize=6)
     stop_decode = threading.Event()
+    decode_error: list[BaseException] = []
+    # Small recycle pool eliminates repeated 25 MB 4K allocations when hw_reader is active
+    buf_pool: queue.Queue[np.ndarray] = queue.Queue()
+    if hw_reader is not None and out_w == width and out_h == height:
+        for _ in range(3):
+            buf_pool.put(np.empty((height, width, 3), dtype=np.uint8))
+
+    def _offer(item) -> None:
+        while not stop_decode.is_set() and not cancel_event.is_set():
+            try:
+                decode_q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
 
     def _decoder_loop() -> None:
         try:
             for f_idx in range(roll_start, seg_end + 1):
                 if stop_decode.is_set() or cancel_event.is_set():
                     break
-                ok, frame_bgr = nvdec.read() if nvdec is not None else cap.read()
+                if hw_reader is not None:
+                    if out_w == width and out_h == height:
+                        try:
+                            frame_bgr = buf_pool.get_nowait()
+                        except queue.Empty:
+                            frame_bgr = np.empty((height, width, 3), dtype=np.uint8)
+                        ok = hw_reader.read_into(frame_bgr)
+                    else:
+                        ok, frame_bgr = hw_reader.read()
+                else:
+                    assert cap is not None
+                    ok, frame_bgr = cap.read()
                 if not ok or frame_bgr is None:
                     break
-                while not stop_decode.is_set() and not cancel_event.is_set():
-                    try:
-                        decode_q.put((f_idx, frame_bgr), timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                _offer((f_idx, frame_bgr))
+        except BaseException as exc:
+            decode_error.append(exc)
         finally:
-            if nvdec is not None:
-                nvdec.close()
-            decode_q.put(None)
+            if hw_reader is not None:
+                hw_reader.close()
+            _offer(None)
 
     dec_thread = threading.Thread(target=_decoder_loop, daemon=True)
     dec_thread.start()
@@ -358,8 +538,10 @@ def _process_segment(
             outs = engine.swap_batch(frames, atlas, swap_cfg, dt=dt, in_place=True, batch_size=batch_sz)
         else:
             outs = [engine.swap_frame(f, atlas, swap_cfg, dt=dt, in_place=True) for f in frames]
-        for (f_idx, _orig), (swapped, meta) in zip(pending, outs):
+        for (f_idx, orig_buf), (swapped, meta) in zip(pending, outs):
             if f_idx < seg_start:
+                if hw_reader is not None and out_w == width and out_h == height:
+                    buf_pool.put(orig_buf)
                 continue
             if out_w != width or out_h != height:
                 swapped = cv2.resize(swapped, (out_w, out_h), interpolation=cv2.INTER_AREA)
@@ -387,7 +569,10 @@ def _process_segment(
                     writer.finalize(cancel=True)
                     return False, count, enc_label
 
-            item = decode_q.get()
+            try:
+                item = decode_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
             if item is None:
                 break
             pending_batch.append(item)
@@ -397,6 +582,15 @@ def _process_segment(
         _flush_batch(pending_batch)
         stop_decode.set()
         dec_thread.join(timeout=2)
+        if decode_error:
+            raise RuntimeError(f"Decoder failed: {decode_error[0]}") from decode_error[0]
+        # Never mark a short segment done (silently causes progressive A/V drift!)
+        expected = seg_end - seg_start + 1
+        allowed_short = eof_tolerance if seg_end >= total_frames - 1 else 0
+        if count < expected - allowed_short:
+            raise RuntimeError(
+                f"Decoder returned {count}/{expected} frames for segment {seg_start}-{seg_end}."
+            )
         writer.finalize(keep_audio=False, cancel=False)
         return True, count, enc_label
     except Exception:
@@ -446,20 +640,15 @@ def export_worker_main(
         atlas, cache_hits = engine.build_face_atlas(faces)
         emit({"type": "status", "stage": f"Face Atlas ready ({atlas.summary()}, {cache_hits} cached). Opening video…"})
 
-        cap = cv2.VideoCapture(target_video_path)
-        if not cap.isOpened():
-            raise RuntimeError(f"Could not open target video: {target_video_path}")
+        width, height, fps, fps_str, total_video_frames = _probe_video_meta(target_video_path)
+        codec_hint = detect_video_codec(target_video_path)
+        color_vf = bt709_decode_filter(target_video_path, width, height)
+        log_info(
+            f"Video metadata: {width}x{height} {fps:.3f}fps ({fps_str}) frames={total_video_frames} "
+            f"codec={codec_hint or 'unknown'} color_vf={color_vf or 'native'}"
+        )
 
         try:
-            total_video_frames = max(1, int(cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-            fps = float(cap.get(cv2.CAP_PROP_FPS))
-            if fps <= 0:
-                fps = 30.0
-            fps_frac = Fraction(fps).limit_denominator(1001)
-            fps_str = f"{fps_frac.numerator}/{fps_frac.denominator}"
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-
             scale = max(0.25, min(1.0, float(exp_cfg.output_scale or 1.0)))
             out_w = max(2, (int(round(width * scale)) // 2) * 2)
             out_h = max(2, (int(round(height * scale)) // 2) * 2)
@@ -472,6 +661,8 @@ def export_worker_main(
 
             use_chunks = bool(exp_cfg.chunked_resume and total_to_process > max(60, int(exp_cfg.chunk_frames)))
             chunk_size = max(60, int(exp_cfg.chunk_frames))
+            if max(width, height) >= 3000 and chunk_size < 600:
+                chunk_size = 600  # cut 4K chunk-respawn & seek overhead in half
 
             if use_chunks:
                 chunks_root = Path(prefs.cache_dir) / "chunks"
@@ -494,7 +685,7 @@ def export_worker_main(
             last_emit = 0.0
             rate_tracker = ExportRateTracker(total_to_process)
             chunk_files: list[Path] = []
-            engine.reset_temporal_state()
+            warm = False  # chunk 0 always cold-starts with pre-roll; sequential warm chunks skip it
 
             for seg_idx, (s_f, e_f) in enumerate(segments):
                 seg_len = e_f - s_f + 1
@@ -505,6 +696,8 @@ def export_worker_main(
                         chunk_files.append(seg_file)
                         done_total += seg_len
                         resumed_frames += seg_len
+                        rate_tracker.total_frames = max(1, total_to_process - resumed_frames)
+                        warm = False  # next uncached chunk needs pre-roll warm-up
                         emit({
                             "type": "progress",
                             "done": done_total,
@@ -541,14 +734,20 @@ def export_worker_main(
                             "encoder": enc_label,
                         })
 
+                preroll = 0 if warm else 12
                 completed, _cnt, _enc = _process_segment(
                     engine, atlas, cap, s_f, e_f, seg_file,
                     width, height, out_w, out_h, fps, fps_str,
                     swap_cfg, exp_cfg, cancel_event, _on_frame,
                     pause_event=pause_event,
+                    preroll_frames=preroll,
                     video_path=target_video_path,
                     prefs=prefs,
+                    codec_hint=codec_hint,
+                    color_vf=color_vf,
+                    total_frames=total_video_frames,
                 )
+                warm = True
                 if not completed:
                     emit({
                         "type": "finished",

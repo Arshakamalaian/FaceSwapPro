@@ -121,6 +121,7 @@ def apply_realism_pass(
     match_sharpness: bool = True,
     eye_catchlight: bool = True,
     frame_idx: int = 0,
+    orig_sharp: float | None = None,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
     """Apply fast low-frequency relight, eye catchlights, tiled grain, and blur matching."""
@@ -129,12 +130,12 @@ def apply_realism_pass(
     h, w = out.shape[:2]
     m = mask_2d[..., np.newaxis] if mask_2d.ndim == 2 else mask_2d
 
-    # 1. Sharpness / Motion-Blur Matching
+    # 1. Sharpness / Motion-Blur Matching (reuse caller's orig_sharp when provided)
     if match_sharpness:
-        orig_sharp = compute_sharpness(orig_bgr)
+        o_sharp = compute_sharpness(orig_bgr) if orig_sharp is None else float(orig_sharp)
         swap_sharp = compute_sharpness(swapped_bgr)
-        if swap_sharp > orig_sharp * 1.8 and orig_sharp < 200.0:
-            ratio = float(np.clip(swap_sharp / max(orig_sharp, 15.0), 1.8, 5.5))
+        if swap_sharp > o_sharp * 1.8 and o_sharp < 200.0:
+            ratio = float(np.clip(swap_sharp / max(o_sharp, 15.0), 1.8, 5.5))
             sigma = float(np.clip((ratio - 1.4) * 0.38, 0.35, 1.8))
             k = max(3, int(round(sigma * 3.0)) | 1)
             out = cv2.GaussianBlur(out, (k, k), sigmaX=sigma, sigmaY=sigma)

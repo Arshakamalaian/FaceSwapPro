@@ -220,7 +220,6 @@ class FaceSwapperEngine:
         self.lab_smoother = EMAStatsSmoother()
         self.mask_smoother = TemporalMaskSmoother()
         self.flow_stabilizer = OpticalFlowStabilizer()
-        self._rng = np.random.default_rng(42)
 
         self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
         self._soft_mask_cache: dict[tuple, np.ndarray] = {}
@@ -375,9 +374,9 @@ class FaceSwapperEngine:
         canvas = np.zeros((input_size, input_size, 3), dtype=np.uint8)
         canvas[:new_h, :new_w, :] = resized
 
-        blob = canvas[:, :, ::-1].astype(np.float32)
-        blob = (blob - 127.5) / 128.0
-        blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...].copy()
+        blob = cv2.dnn.blobFromImage(
+            canvas, 1.0 / 128.0, (input_size, input_size), (127.5, 127.5, 127.5), swapRB=True
+        )
 
         sess = self.models.get_session("retinaface", allow_trt=True, input_tag="s640")
         outputs = sess.run(list(_RF_SCORES + _RF_BBOXES + _RF_KPSS), {"input.1": blob})
@@ -621,6 +620,8 @@ class FaceSwapperEngine:
                         if chosen is not None:
                             self.tracker.update(chosen[0], chosen[1], full_detect=False)
                             detect_mode = "roi"
+                if chosen is None:
+                    self.tracker.force_full_detect()
 
             raw_bbox = chosen[0] if chosen is not None else None
             raw_kps = chosen[1] if chosen is not None else None
@@ -653,16 +654,20 @@ class FaceSwapperEngine:
             target_yaw = estimate_yaw_signed(kps)
             latent_512 = source_latent_or_atlas.query(target_yaw) if isinstance(source_latent_or_atlas, FaceAtlas) else source_latent_or_atlas
 
-            mat_128 = _estimate_affine_matrix(kps, 128)
-            orig_128 = cv2.warpAffine(frame_bgr, mat_128, (128, 128), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
             restorer_key = self.models.choose_restorer(
                 settings.restorer_mode, face_px, mid_px=settings.adaptive_mid_px, high_px=settings.adaptive_high_px
             )
             canvas_size = 512 if restorer_key in ("gfpgan512", "gpen512") else 256
             mat_work = _estimate_affine_matrix(kps, canvas_size)
             orig_work = cv2.warpAffine(frame_bgr, mat_work, (canvas_size, canvas_size), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+            if canvas_size == 256:
+                orig_128 = cv2.resize(orig_work, (128, 128), interpolation=cv2.INTER_AREA)
+            else:
+                mat_128 = _estimate_affine_matrix(kps, 128)
+                orig_128 = cv2.warpAffine(frame_bgr, mat_128, (128, 128), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+            orig_sharp = compute_sharpness(orig_work)
             if settings.perceptual_budget and settings.restorer_mode == "adaptive" and restorer_key is not None:
-                if perceptual_should_skip_restorer(face_px, compute_sharpness(orig_work)):
+                if perceptual_should_skip_restorer(face_px, orig_sharp):
                     restorer_key = None
 
             active_items.append({
@@ -679,6 +684,7 @@ class FaceSwapperEngine:
                 "canvas_size": canvas_size,
                 "mat_work": mat_work,
                 "orig_work": orig_work,
+                "orig_sharp": orig_sharp,
                 "detect_mode": detect_mode,
                 "det_ms": det_ms,
                 "actor_sim": actor_sim,
@@ -727,14 +733,16 @@ class FaceSwapperEngine:
                 a = it["alpha_r"]
                 it["swapped_work"] = cv2.addWeighted(restored, a, it["swapped_work"], 1.0 - a, 0.0)
 
-        # Stage C2: batched dfl_xseg (group by 256 canvas)
+        # Stage C2: batched dfl_xseg (avoid double-blurring when mask_blur_px > 0)
         use_xseg = bool(settings.use_xseg_mask and getattr(settings, "xseg_enabled", True))
+        blur_px_cfg = int(getattr(settings, "mask_blur_px", 0))
+        xseg_blur_k = 0 if blur_px_cfg > 0 else int(settings.xseg_blur)
         xseg_outs: dict[int, np.ndarray] = {}
         if use_xseg:
             xseg_idxs = list(range(len(active_items)))
             masks = self._run_xseg_mask_batch(
                 [active_items[k]["orig_work"] for k in xseg_idxs],
-                blur_k=int(getattr(settings, "mask_blur_px", settings.xseg_blur)),
+                blur_k=xseg_blur_k,
                 batch_size=batch_size,
             )
             for k, m in zip(xseg_idxs, masks):
@@ -754,7 +762,7 @@ class FaceSwapperEngine:
 
             mask = self._get_border_mask(
                 canvas_size, settings.mask_top, settings.mask_bottom, settings.mask_left, settings.mask_right, settings.mask_blur
-            ).copy()
+            )
             if use_xseg and k in xseg_outs:
                 xm = xseg_outs[k]
                 if settings.temporal_stabilize and settings.mask_temporal_ema > 0.0:
@@ -795,6 +803,7 @@ class FaceSwapperEngine:
                     match_sharpness=settings.match_sharpness,
                     eye_catchlight=True,
                     frame_idx=self._frame_counter,
+                    orig_sharp=it.get("orig_sharp"),
                 )
 
             yaw_factor = _compute_yaw_factor(kps) if settings.angle_aware_blend else 1.0
@@ -952,10 +961,9 @@ class FaceSwapperEngine:
         bias = target_mean - src_mean * scale
 
         src_lab = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2LAB)
-        out_lab = np.empty_like(src_lab)
-        for c in range(3):
-            lut = np.clip(np.arange(256, dtype=np.float32) * scale[c] + bias[c], 0.0, 255.0).astype(np.uint8)
-            out_lab[:, :, c] = cv2.LUT(src_lab[:, :, c], lut)
+        ramp = np.arange(256, dtype=np.float32)[:, np.newaxis]
+        lut = np.clip(ramp * scale + bias, 0.0, 255.0).astype(np.uint8).reshape(1, 256, 3)
+        out_lab = cv2.LUT(src_lab, lut)
         return cv2.cvtColor(out_lab, cv2.COLOR_LAB2BGR)
 
     # ---- Main per-frame entry point ----------------------------------------------
@@ -1057,6 +1065,8 @@ class FaceSwapperEngine:
                     if chosen is not None:
                         self.tracker.update(chosen[0], chosen[1], full_detect=False)
                         detect_mode = "roi"
+            if chosen is None:
+                self.tracker.force_full_detect()
 
         # Apply PointGate + Velocity-Decay Gap Fill (prevents 1-frame unswapped flashes & wrong-face jumps)
         if force_full_detect:
@@ -1110,14 +1120,7 @@ class FaceSwapperEngine:
         else:
             latent_512 = source_latent_or_atlas
 
-        # 2. Align & Swap at 128x128
-        t0 = time.perf_counter()
-        mat_128 = _estimate_affine_matrix(kps, 128)
-        orig_128 = cv2.warpAffine(frame_bgr, mat_128, (128, 128), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
-        swapped_128 = self._run_inswapper(orig_128, latent_512)
-        timings["swap"] = (time.perf_counter() - t0) * 1000.0
-
-        # 3. Perceptual Quality Budget + Adaptive Restorer selection
+        # 2. Perceptual Quality Budget + Adaptive Restorer selection + Single-Pass Align (256px)
         restorer_key = self.models.choose_restorer(
             settings.restorer_mode,
             face_px,
@@ -1127,10 +1130,21 @@ class FaceSwapperEngine:
         canvas_size = 512 if restorer_key in ("gfpgan512", "gpen512") else 256
         mat_work = _estimate_affine_matrix(kps, canvas_size)
         orig_work = cv2.warpAffine(frame_bgr, mat_work, (canvas_size, canvas_size), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        if canvas_size == 256:
+            orig_128 = cv2.resize(orig_work, (128, 128), interpolation=cv2.INTER_AREA)
+        else:
+            mat_128 = _estimate_affine_matrix(kps, 128)
+            orig_128 = cv2.warpAffine(frame_bgr, mat_128, (128, 128), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+
+        t0 = time.perf_counter()
+        swapped_128 = self._run_inswapper(orig_128, latent_512)
+        timings["swap"] = (time.perf_counter() - t0) * 1000.0
+
         swapped_work = cv2.resize(swapped_128, (canvas_size, canvas_size), interpolation=cv2.INTER_CUBIC)
+        orig_sharp = compute_sharpness(orig_work)
 
         if settings.perceptual_budget and settings.restorer_mode == "adaptive" and restorer_key is not None:
-            if perceptual_should_skip_restorer(face_px, compute_sharpness(orig_work)):
+            if perceptual_should_skip_restorer(face_px, orig_sharp):
                 restorer_key = None
 
         if capture_stages:
@@ -1153,7 +1167,10 @@ class FaceSwapperEngine:
             stages["restore"] = swapped_work.copy()
 
         # 5. VisoMaster 4-Side Border Mask (+ XSeg + Differencing + Inner-Mouth/Teeth preservation + Erode/Blur)
+        # Apply mask_blur_px ONCE inside _refine_mask_edges (avoid double-blurring with XSeg).
         use_xseg = bool(settings.use_xseg_mask and getattr(settings, "xseg_enabled", True))
+        blur_px = int(getattr(settings, "mask_blur_px", 0))
+        xseg_blur_k = 0 if blur_px > 0 else int(settings.xseg_blur)
         mask = self._get_border_mask(
             canvas_size,
             settings.mask_top,
@@ -1161,10 +1178,10 @@ class FaceSwapperEngine:
             settings.mask_left,
             settings.mask_right,
             settings.mask_blur,
-        ).copy()
+        )
         if use_xseg:
             t0 = time.perf_counter()
-            xseg = self._run_xseg_mask(orig_work, blur_k=int(getattr(settings, "mask_blur_px", settings.xseg_blur)))
+            xseg = self._run_xseg_mask(orig_work, blur_k=xseg_blur_k)
             if settings.temporal_stabilize and not force_full_detect and settings.mask_temporal_ema > 0.0:
                 xseg = self.mask_smoother.update(xseg, blend_prev=settings.mask_temporal_ema)
             mask = mask * xseg
@@ -1218,6 +1235,7 @@ class FaceSwapperEngine:
                 match_sharpness=settings.match_sharpness,
                 eye_catchlight=True,
                 frame_idx=self._frame_counter,
+                orig_sharp=orig_sharp,
             )
             timings["realism"] = (time.perf_counter() - t0) * 1000.0
         if capture_stages:
@@ -1262,19 +1280,22 @@ class FaceSwapperEngine:
         inv_roi[1, 2] -= y1
 
         warped_face = cv2.warpAffine(swapped_work, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
-        warped_mask = cv2.warpAffine(mask_2d, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
-        warped_mask = np.clip(warped_mask, 0.0, 1.0)[..., np.newaxis]
+        warped_mask = np.clip(
+            cv2.warpAffine(mask_2d, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT),
+            0.0,
+            1.0,
+        )
 
         out = frame_bgr if in_place else frame_bgr.copy()
-        roi = out[y1:y2, x1:x2].astype(np.float32)
-        blended = roi * (1.0 - warped_mask) + warped_face.astype(np.float32) * warped_mask
+        blended = cv2.blendLinear(warped_face, out[y1:y2, x1:x2], warped_mask, 1.0 - warped_mask)
         if capture_stages and getattr(settings, "mask_debug_overlay", False):
             # VisoMaster-style semi-transparent mask tint overlay for edge tuning (preview only)
             tint = np.zeros_like(blended)
-            tint[..., 1] = 220.0  # green tint for active swap mask
-            tint[..., 0] = 60.0
-            blended = blended * (1.0 - warped_mask * 0.42) + tint * (warped_mask * 0.42)
-        out[y1:y2, x1:x2] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
+            tint[..., 1] = 220  # green tint for active swap mask
+            tint[..., 0] = 60
+            alpha = warped_mask * 0.42
+            blended = cv2.blendLinear(tint, blended, alpha, 1.0 - alpha)
+        out[y1:y2, x1:x2] = blended
         timings["paste"] = (time.perf_counter() - t0) * 1000.0
         if capture_stages:
             stages["final"] = out

@@ -172,6 +172,7 @@ class ModelManager:
         use_trt: bool = True,
         vram_budget_mb: int = 4500,
         execution_provider: str = "auto",
+        trt_opt_level: int = 2,
     ):
         self.models_dir = Path(models_dir)
         self.trt_cache_dir = Path(trt_cache_dir)
@@ -179,6 +180,7 @@ class ModelManager:
         self.use_trt = bool(use_trt)
         self.execution_provider = str(execution_provider or "auto").lower()
         self.vram_budget_mb = int(vram_budget_mb)
+        self.trt_opt_level = max(0, min(5, int(trt_opt_level)))
 
         self._sessions: dict[str, ort.InferenceSession] = {}
         self._backends: dict[str, str] = {}
@@ -225,7 +227,7 @@ class ModelManager:
             "trt_engine_cache_path": str(cache_path),
             "trt_timing_cache_enable": True,
             "trt_timing_cache_path": str(cache_path),
-            "trt_builder_optimization_level": 2,
+            "trt_builder_optimization_level": self.trt_opt_level,
         }
         if profile_shapes:
             opts.update(profile_shapes)
@@ -355,7 +357,8 @@ class ModelManager:
             cache_path = None
             cache_key = ""
             if want_trt and "TensorrtExecutionProvider" in self._avail_providers:
-                cache_key = f"{key}_{input_tag}_b{batch_size}_fp16"
+                opt_tag = f"_o{self.trt_opt_level}" if self.trt_opt_level != 2 else ""
+                cache_key = f"{key}_{input_tag}_b{batch_size}_fp16{opt_tag}"
                 cache_path = self.trt_cache_dir / cache_key
                 profile_shapes = self._batch_profile_shapes(key, opt_batch=batch_size, max_batch=max(8, batch_size)) if batch_size > 1 else None
                 providers.append(self._trt_provider(cache_key, cuda_graph=False, profile_shapes=profile_shapes))

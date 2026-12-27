@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -165,6 +166,34 @@ def detect_video_codec(video_path: str) -> str:
     except Exception:
         pass
     return ""
+
+
+def bt709_decode_filter(video_path: str, width: int, height: int) -> list[str]:
+    """Force BT.709 decode matrix for untagged HD sources (prevents BT.601 green shift).
+
+    NOTE: Call ONCE per job (not per chunk) to avoid repeated ffmpeg spawns.
+    """
+    ff = find_ffmpeg()
+    if not ff or min(width, height) < 720:
+        return []
+    try:
+        r = subprocess.run(
+            [ff, "-hide_banner", "-i", str(video_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+    except Exception:
+        return []
+    line = next((l for l in (r.stderr or "").lower().splitlines() if "video:" in l), "")
+    m = re.search(r"(?:yuv|nv12|p010)[a-z0-9]*\(([^)]*)\)", line)
+    tags = m.group(1) if m else ""
+    if any(t in tags for t in ("bt709", "bt470", "smpte", "bt2020", "fcc")):
+        return []
+    return ["-vf", "scale=in_color_matrix=bt709"]
 
 
 def log_hardware_diagnostics(prefs=None) -> dict[str, object]:
@@ -365,8 +394,12 @@ class BufferedVideoWriter:
                     ff, cand, self.width, self.height, self.fps, self.quality, str(self.temp_path),
                     nvenc_preset=self.nvenc_preset, fps_str=self.fps_str,
                 )
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-                time.sleep(0.08)
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                # Poll briefly for startup failure instead of sleeping unconditionally 80ms
+                for _ in range(4):
+                    time.sleep(0.015)
+                    if proc.poll() is not None:
+                        break
                 if proc.poll() is None:
                     self._proc = proc
                     self.encoder_label = label
@@ -396,24 +429,33 @@ class BufferedVideoWriter:
                     arr = np.ascontiguousarray(frame, dtype=np.uint8)
                     if arr.shape[1] != self.width or arr.shape[0] != self.height:
                         arr = cv2.resize(arr, (self.width, self.height))
-                    self._proc.stdin.write(arr.tobytes())
+                    self._proc.stdin.write(memoryview(arr).cast("B"))
                 elif self._cv_writer is not None:
                     self._cv_writer.write(frame)
             except Exception as exc:
                 self._error = str(exc)
                 break
 
+    def _put(self, item) -> bool:
+        """Bounded put that exits cleanly if the writer thread died."""
+        while self._thread is not None and self._thread.is_alive():
+            try:
+                self._q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def write(self, frame_bgr: np.ndarray) -> None:
-        if self._error:
-            raise RuntimeError(f"Encoder write failed: {self._error}")
-        self._q.put(frame_bgr)
+        if self._error or not self._put(frame_bgr):
+            raise RuntimeError(f"Encoder write failed: {self._error or 'writer thread stopped'}")
 
     def finalize(self, *, source_audio_video: str | None = None, start_time: float = 0.0, stop_time: float | None = None, keep_audio: bool = True, cancel: bool = False) -> Path | None:
         if self._closed:
             return self.final_path if self.final_path.is_file() else None
         self._closed = True
 
-        self._q.put(None)
+        self._put(None)
         if self._thread is not None:
             self._thread.join(timeout=60)
 
@@ -422,8 +464,15 @@ class BufferedVideoWriter:
                 if self._proc.stdin:
                     self._proc.stdin.close()
                 self._proc.wait(timeout=60)
-            except Exception:
-                pass
+            except Exception as exc:
+                if not cancel:
+                    self._error = self._error or f"ffmpeg did not exit cleanly: {exc}"
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            if not cancel and self._proc.returncode not in (0, None):
+                self._error = self._error or f"ffmpeg exit code {self._proc.returncode}"
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=2)
         if self._cv_writer is not None:
