@@ -153,16 +153,24 @@ class _NvdecFrameReader:
         if not ff or self._frame_bytes <= 0:
             return
         start_sec = max(0.0, float(start_frame) / max(fps, 1e-3))
+        fast_seek = max(0.0, start_sec - 2.0) if start_sec > 2.0 else 0.0
+        precise_seek = max(0.0, start_sec - fast_seek)
         for dec in ("h264_cuvid", "hevc_cuvid"):
             cmd = [
                 ff, "-hide_banner", "-loglevel", "error",
                 "-hwaccel", "cuda", "-c:v", dec,
-                "-ss", f"{start_sec:.6f}",
-                "-i", str(video_path),
+            ]
+            if fast_seek > 0.0:
+                cmd += ["-ss", f"{fast_seek:.6f}"]
+            cmd += ["-i", str(video_path)]
+            if precise_seek > 0.0:
+                cmd += ["-ss", f"{precise_seek:.6f}"]
+            cmd += [
                 "-frames:v", str(max(1, num_frames)),
                 "-f", "rawvideo", "-pix_fmt", "bgr24",
                 "pipe:1",
             ]
+            proc = None
             try:
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=self._frame_bytes * 2)
                 raw = proc.stdout.read(self._frame_bytes) if proc.stdout else b""
@@ -172,10 +180,22 @@ class _NvdecFrameReader:
                     self._ok = True
                     log_info(f"NVDEC decode active: {dec} ({width}x{height} from frame {start_frame})")
                     return
+                if proc.stdout:
+                    proc.stdout.close()
                 proc.terminate()
                 proc.wait(timeout=2)
             except Exception:
-                pass
+                if proc is not None:
+                    try:
+                        if proc.stdout:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
 
     @property
     def active(self) -> bool:
@@ -252,7 +272,7 @@ def _process_segment(
     )
     enc_label = writer.encoder_label
     dt = 1.0 / fps
-    batch_sz = 4 if getattr(exp_cfg, "batch_export", True) else 1
+    batch_sz = 4 if getattr(exp_cfg, "batch_export", False) else 1
 
     # Tight bounded queue for 16 GB RAM safety (especially important for 4K frames)
     decode_q: queue.Queue = queue.Queue(maxsize=6)

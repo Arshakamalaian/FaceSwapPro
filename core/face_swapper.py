@@ -431,10 +431,15 @@ class FaceSwapperEngine:
         if b == 1:
             return [self._run_inswapper(faces_128_bgr[0], latents_512[0])]
         # Inswapper ONNX has fixed batch=1 on `source` [1, 512]; only batch when all share the same latent.
-        ref_lat = latents_512[0].astype(np.float16).reshape(1, 512)
-        same_latent = all(np.allclose(l.reshape(1, 512), ref_lat, atol=1e-4) for l in latents_512[1:])
+        # Compare in float32 BEFORE casting to float16 so fp16 rounding never falsely disables batching.
+        ref_f32 = latents_512[0].astype(np.float32).reshape(1, 512)
+        same_latent = all(
+            np.allclose(l.astype(np.float32).reshape(1, 512), ref_f32, atol=1e-3)
+            for l in latents_512[1:]
+        )
         if not same_latent:
             return [self._run_inswapper(f, l) for f, l in zip(faces_128_bgr, latents_512)]
+        ref_lat = ref_f32.astype(np.float16)
 
         sess = self.models.get_session("inswapper", allow_trt=True, input_tag="s128", batch_size=batch_size)
         imgs = np.stack(
