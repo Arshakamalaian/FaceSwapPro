@@ -43,25 +43,25 @@ class SwapSettings:
 
     # Restoration (Adaptive stays on fast TRT FP16 GPEN-256 — never traps on CUDA FP32 GFPGAN-512!)
     restorer_mode: str = "adaptive"       # "adaptive" | "gpen256" | "gfpgan512" | "gpen512" | "none"
-    restorer_blend: float = 0.65          # 0.0 = swapped only, 1.0 = full restorer
+    restorer_blend: float = 0.45          # 0.45 = natural pores & avoids GPEN jaw scar / open-eye prior
     adaptive_mid_px: int = 90             # Smooth ramp starts at 90px face width -> full blend at 150px
     adaptive_high_px: int = 9999          # Keep adaptive strictly on fast TRT FP16 GPEN-256
     perceptual_budget: bool = True        # Auto-skip heavy restorer on blurry / fast-moving small faces
 
-    # Realism Pass (zero extra AI models, ~1.5-3 ms on ROI only!)
+    # Realism Pass (zero extra AI models, ~1 ms on GPU!)
     realism_pass: bool = True             # Enable matched grain + relight + motion-blur match
-    relight_strength: float = 0.25        # High-pass local lighting / specular glint transfer (0..1)
-    grain_strength: float = 0.35          # Real camera grain re-injection (0..1.5)
+    relight_strength: float = 0.35        # Low-freq local lighting / specular glint transfer (0..1)
+    grain_strength: float = 0.45          # Real camera grain re-injection (0..1.5)
     match_sharpness: bool = True          # Match swapped face softness to target motion blur
 
-    # Masking & Blending (tuned defaults prevent source-bangs forehead smudge & jaw seam scar)
-    mask_top: float = 0.21                # Top border margin (0.0 .. 0.40; hides source bangs bleed)
-    mask_bottom: float = 0.10             # Bottom border margin (0.0 .. 0.40)
+    # Masking & Blending (visually tuned on 4K D:\test-face: zero bangs smudge, zero jaw scar)
+    mask_top: float = 0.26                # Top border margin (0.0 .. 0.40; hides source bangs bleed)
+    mask_bottom: float = 0.13             # Bottom border margin (0.0 .. 0.40; blends natural chin/beard)
     mask_left: float = 0.08               # Left border margin (0.0 .. 0.40)
     mask_right: float = 0.08              # Right border margin (0.0 .. 0.40)
     mask_blur: float = 0.14               # Border Gaussian feather ratio (0.02 .. 0.35)
-    mask_erode: int = 2                   # Mask erosion/dilation px (-20..+20; positive trims jaw seam)
-    mask_blur_px: int = 11                # Refined mask Gaussian blur px (0..40)
+    mask_erode: int = 4                   # Mask erosion/dilation px (-20..+20; trims jaw/ear seam)
+    mask_blur_px: int = 15                # Refined mask Gaussian blur px (0..40; seamless edge feather)
     diff_threshold: float = 0.0           # VisoMaster differencing (0.0=off, 0.01..0.35)
     restore_mouth: float = 0.0            # Blend original inner-mouth/teeth back (0.0..1.0)
     mouth_mask_preserve: bool = False     # Quick toggle preserving target inner mouth/teeth
@@ -117,14 +117,18 @@ PRESETS: dict[str, dict] = {
         "roi_tracking": True,
         "smooth_landmarks": True,
         "color_match_lab": True,
-        "color_match_ema": 0.25,
+        "color_match_ema": 0.18,
         "restorer_mode": "adaptive",
-        "restorer_blend": 0.65,
+        "restorer_blend": 0.45,
         "perceptual_budget": True,
         "realism_pass": True,
-        "relight_strength": 0.25,
-        "grain_strength": 0.35,
+        "relight_strength": 0.35,
+        "grain_strength": 0.45,
         "match_sharpness": True,
+        "mask_top": 0.26,
+        "mask_bottom": 0.13,
+        "mask_erode": 4,
+        "mask_blur_px": 15,
         "use_xseg_mask": True,
         "angle_aware_blend": True,
         "swap_strength": 1.0,
