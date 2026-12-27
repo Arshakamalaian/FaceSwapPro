@@ -14,6 +14,7 @@ Pipeline for each video frame:
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import time
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,11 @@ import numpy as np
 
 try:
     import torch
+    import torch.nn.functional as F
     _HAS_CUDA_TORCH = bool(torch.cuda.is_available())
 except Exception:
     torch = None  # type: ignore
+    F = None  # type: ignore
     _HAS_CUDA_TORCH = False
 
 from config import EMBEDDINGS_CACHE_DIR, MODELS_DIR, TRT_CACHE_DIR, SwapSettings
@@ -33,14 +36,31 @@ from core.embedding_cache import EmbeddingCache
 from core.face_atlas import AtlasEntry, FaceAtlas
 from core.model_manager import ModelManager
 from core.realism import (
+    _GRAIN_CACHE,
     apply_realism_pass,
     compute_sharpness,
     estimate_yaw_signed,
     perceptual_should_skip_restorer,
 )
 from core.smoothing import EMAStatsSmoother, OneEuroFilter, RobustLandmarkTracker
-from core.temporal_stabilizer import OpticalFlowStabilizer, TemporalMaskSmoother
+from core.temporal_stabilizer import OpticalFlowStabilizer, TemporalFaceDeflickerGPU, TemporalMaskSmoother
 from core.tracker import FaceTracker
+if _HAS_CUDA_TORCH:
+    from core.gpu_ops import (
+        close_mask_holes_gpu,
+        color_match_lab_gpu,
+        compute_sharpness_gpu,
+        detect_closed_eyes_score_gpu,
+        downscale_nv12_gpu,
+        face_box,
+        nv12_to_det640_rgb,
+        nv12_to_rgb_roi,
+        paste_rgb_into_nv12_bt709_tv,
+        realism_pass_gpu,
+        refine_mask_gpu,
+        warp_gpu,
+    )
+    from core.gpu_session import StaticGpuSession, StaticMultiOutGpuSession
 
 
 # Standard ArcFace 112x112 5-point reference landmarks
@@ -186,6 +206,29 @@ def _resolve_actor_lock(settings: SwapSettings) -> tuple[np.ndarray | None, floa
     return vec / norm, thresh
 
 
+def _close_mask_holes_cpu(mask: np.ndarray, k: int = 11) -> np.ndarray:
+    """Fill dark interior holes inside XSeg masks (e.g. nose bridge shadow cutout)."""
+    kk = int(k) | 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kk, kk))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    return np.maximum(mask, closed * 0.98).astype(np.float32)
+
+
+def _detect_closed_eyes_score_cpu(orig_bgr: np.ndarray) -> float:
+    """Return [0.0 (open), 1.0 (closed)] to suppress GPEN open-eye hallucination on blinks."""
+    h, w = orig_bgr.shape[:2]
+    gray = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
+    y1, y2 = int(h * 0.35), int(h * 0.45)
+    left_eye = gray[y1:y2, int(w * 0.26) : int(w * 0.42)]
+    right_eye = gray[y1:y2, int(w * 0.58) : int(w * 0.74)]
+    if left_eye.size == 0 or right_eye.size == 0:
+        return 0.0
+    pl = float(np.percentile(left_eye, 90) - np.percentile(left_eye, 10))
+    pr = float(np.percentile(right_eye, 90) - np.percentile(right_eye, 10))
+    contrast = 0.5 * (pl + pr)
+    return float(max(0.0, min(1.0, (0.28 - contrast) / 0.14)))
+
+
 def _compute_yaw_factor(kps: np.ndarray) -> float:
     asym = abs(estimate_yaw_signed(kps))
     if asym <= 0.25:
@@ -220,14 +263,26 @@ class FaceSwapperEngine:
         self.lab_smoother = EMAStatsSmoother()
         self.mask_smoother = TemporalMaskSmoother()
         self.flow_stabilizer = OpticalFlowStabilizer()
+        self.deflicker_gpu = TemporalFaceDeflickerGPU()
 
         self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
         self._soft_mask_cache: dict[tuple, np.ndarray] = {}
+        self._soft_mask_gpu_cache: dict[tuple, Any] = {}
         self._frame_counter: int = 0
 
-        # Concurrent CUDA streams to overlap gpen256 restoration || dfl_xseg masking
-        self._stream_restore = torch.cuda.Stream() if _HAS_CUDA_TORCH else None
-        self._stream_xseg = torch.cuda.Stream() if _HAS_CUDA_TORCH else None
+        # Dedicated single-thread executor owning `dfl_xseg` exclusively so
+        # (inswapper -> upscale -> gpen256) || dfl_xseg overlap 100% safely.
+        self._xseg_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ort_xseg") if _HAS_CUDA_TORCH else None
+        self._static_inswap: Any = None
+        self._static_gpen: Any = None
+        self._static_xseg: Any = None
+        self._static_det: Any = None
+        self._det_canvas_gpu: Any = None
+        self._last_latent_src_np: np.ndarray | None = None
+        self._last_latent_gpu: Any = None
+        self._gpu_mask_prev: Any = None
+        self._grain_sigma_ema: float = 0.0
+        self._grain_call_count: int = 0
 
     def _run_ort_gpu(
         self,
@@ -269,6 +324,24 @@ class FaceSwapperEngine:
         self.lab_smoother.reset()
         self.mask_smoother.reset()
         self.flow_stabilizer.reset()
+        self.deflicker_gpu.reset()
+        self.lab_smoother._gpu_state = None
+        self._gpu_mask_prev = None
+
+    def close(self) -> None:
+        """Release static GPU sessions and background XSeg executor cleanly."""
+        self._static_inswap = None
+        self._static_gpen = None
+        self._static_xseg = None
+        self._static_det = None
+        self._det_canvas_gpu = None
+        self._gpu_mask_prev = None
+        if self._xseg_pool is not None:
+            try:
+                self._xseg_pool.shutdown(wait=True)
+            except Exception:
+                pass
+            self._xseg_pool = None
 
     def _get_anchors(self, feat_h: int, feat_w: int, stride: int) -> np.ndarray:
         key = (feat_h, feat_w, stride)
@@ -1151,7 +1224,8 @@ class FaceSwapperEngine:
             stages["detect"] = orig_work.copy()
             stages["swap"] = swapped_work.copy()
 
-        # 4. Restore with smooth size-based ramp (prevents mid-shot texture pop!)
+        # 4. Restore with smooth size-based ramp + closed-eye GPEN hallucination guard
+        closed_eye_score = _detect_closed_eyes_score_cpu(orig_work)
         if restorer_key is not None and settings.restorer_blend > 0.0:
             t0 = time.perf_counter()
             if settings.restorer_mode == "adaptive":
@@ -1159,6 +1233,9 @@ class FaceSwapperEngine:
                 alpha_r = float(np.clip(settings.restorer_blend, 0.0, 1.0)) * ramp
             else:
                 alpha_r = float(np.clip(settings.restorer_blend, 0.0, 1.0))
+            if closed_eye_score > 0.15:
+                # Suppress GPEN's open-eye prior on blinking/closed eyelids!
+                alpha_r *= max(0.18, 1.0 - closed_eye_score * 0.82)
             if alpha_r > 0.02:
                 restored = self._run_restorer(restorer_key, swapped_work)
                 swapped_work = cv2.addWeighted(restored, alpha_r, swapped_work, 1.0 - alpha_r, 0.0)
@@ -1182,6 +1259,7 @@ class FaceSwapperEngine:
         if use_xseg:
             t0 = time.perf_counter()
             xseg = self._run_xseg_mask(orig_work, blur_k=xseg_blur_k)
+            xseg = _close_mask_holes_cpu(xseg, k=11)  # patch nose-bridge dark cutout
             if settings.temporal_stabilize and not force_full_detect and settings.mask_temporal_ema > 0.0:
                 xseg = self.mask_smoother.update(xseg, blend_prev=settings.mask_temporal_ema)
             mask = mask * xseg
@@ -1234,6 +1312,7 @@ class FaceSwapperEngine:
                 grain_strength=settings.grain_strength,
                 match_sharpness=settings.match_sharpness,
                 eye_catchlight=True,
+                closed_eye_score=closed_eye_score,
                 frame_idx=self._frame_counter,
                 orig_sharp=orig_sharp,
             )
@@ -1319,4 +1398,387 @@ class FaceSwapperEngine:
             "backends": self.models.backend_report(),
             "timings_ms": timings,
             "stages": stages,
+        }
+
+    # ---- Phase 2: NV12-Native GPU-Resident Pipeline (Zero 4K RGB round-trip) ----
+
+    def _ensure_static_sessions(self) -> None:
+        if self._static_inswap is None:
+            s = self.models.get_session("inswapper", allow_trt=True, input_tag="s128")
+            self._static_inswap = StaticGpuSession(
+                s,
+                {"target": ((1, 3, 128, 128), torch.float16), "source": ((1, 512), torch.float16)},
+                "output",
+                (1, 3, 128, 128),
+                torch.float16,
+            )
+        if self._static_gpen is None:
+            s = self.models.get_session("gpen256", allow_trt=True, input_tag="trt_fp16_256")
+            self._static_gpen = StaticGpuSession(
+                s,
+                {"input": ((1, 3, 256, 256), torch.float32)},
+                "output",
+                (1, 3, 256, 256),
+                torch.float32,
+            )
+        if self._static_det is None:
+            s = self.models.get_session("retinaface", allow_trt=True, input_tag="s640")
+            self._static_det = StaticMultiOutGpuSession(
+                s, "input.1", (1, 3, 640, 640), torch.float32, _RF_SCORES + _RF_BBOXES + _RF_KPSS
+            )
+        if self._det_canvas_gpu is None:
+            self._det_canvas_gpu = torch.empty((1, 3, 640, 640), dtype=torch.float32, device="cuda")
+
+    def _run_xseg_static_gpu(self, orig_work_bgr_nhwc: "torch.Tensor") -> "torch.Tensor":
+        """Must run exclusively on `self._xseg_pool` thread (owns `dfl_xseg` session)."""
+        if self._static_xseg is None:
+            s = self.models.get_session("dfl_xseg", allow_trt=True, input_tag="trt_fp16_3")
+            self._static_xseg = StaticGpuSession(
+                s,
+                {"xseg_input:0": ((1, 256, 256, 3), torch.float32)},
+                "xseg_output:0",
+                (1, 256, 256, 1),
+                torch.float32,
+            )
+        out = self._static_xseg.run(**{"xseg_input:0": orig_work_bgr_nhwc})
+        return out.permute(0, 3, 1, 2).clamp(0.0, 1.0).clone()
+
+    def _decode_rf_outputs(
+        self, outputs: list[np.ndarray], det_scale: float, score_thresh: float, ox: float = 0.0, oy: float = 0.0
+    ) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        scores_all, bboxes_all, kpss_all = [], [], []
+        for idx, stride in enumerate(_RF_STRIDES):
+            scores = outputs[idx].reshape(-1)
+            bbox_preds = outputs[idx + 3] * stride
+            kps_preds = outputs[idx + 6] * stride
+            pos = np.where(scores >= score_thresh)[0]
+            if pos.size == 0:
+                continue
+            feat = 640 // stride
+            anchors = self._get_anchors(feat, feat, stride)[pos]
+            b = bbox_preds[pos]
+            k = kps_preds[pos]
+            boxes = np.stack(
+                [anchors[:, 0] - b[:, 0], anchors[:, 1] - b[:, 1], anchors[:, 0] + b[:, 2], anchors[:, 1] + b[:, 3]],
+                axis=-1,
+            ) / det_scale
+            if ox or oy:
+                boxes[:, [0, 2]] += ox
+                boxes[:, [1, 3]] += oy
+            kps = np.zeros((len(pos), 5, 2), dtype=np.float32)
+            for p_idx in range(5):
+                kps[:, p_idx, 0] = (anchors[:, 0] + k[:, p_idx * 2]) / det_scale + ox
+                kps[:, p_idx, 1] = (anchors[:, 1] + k[:, p_idx * 2 + 1]) / det_scale + oy
+            scores_all.append(scores[pos])
+            bboxes_all.append(boxes)
+            kpss_all.append(kps)
+        if not scores_all:
+            return []
+        sc = np.concatenate(scores_all)
+        bb = np.concatenate(bboxes_all)
+        kp = np.concatenate(kpss_all)
+        keep = _nms(bb, sc, thresh=0.4)
+        return [(bb[i], kp[i], float(sc[i])) for i in keep]
+
+    def _detect_from_roi_gpu(
+        self, nv12_gpu: "torch.Tensor", h: int, w: int, roi: tuple[int, int, int, int], score_thresh: float, matrix: str
+    ) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        rx1, ry1, rx2, ry2 = (roi[0] // 2) * 2, (roi[1] // 2) * 2, (roi[2] // 2) * 2, (roi[3] // 2) * 2
+        if (rx2 - rx1) < 32 or (ry2 - ry1) < 32:
+            return []
+        rgb_roi = nv12_to_rgb_roi(nv12_gpu, h, w, (rx1, ry1, rx2, ry2), matrix=matrix)
+        rh, rw = int(rgb_roi.shape[-2]), int(rgb_roi.shape[-1])
+        im_ratio = float(rh) / max(1.0, float(rw))
+        if im_ratio > 1.0:
+            nh, nw = 640, max(2, int(640 / im_ratio))
+        else:
+            nw, nh = 640, max(2, int(640 * im_ratio))
+        det_scale = float(nh) / max(1.0, float(rh))
+        resized = F.interpolate(rgb_roi, size=(nh, nw), mode="bilinear", align_corners=False)
+        self._det_canvas_gpu.zero_()
+        self._det_canvas_gpu[0, :, :nh, :nw] = (resized[0] - 127.5) * (1.0 / 128.0)
+        outs = self._static_det.run(self._det_canvas_gpu)
+        return self._decode_rf_outputs(outs, det_scale, score_thresh, ox=float(rx1), oy=float(ry1))
+
+    def _get_border_mask_gpu(
+        self, size: int, top: float, bottom: float, left: float, right: float, blur_ratio: float
+    ) -> "torch.Tensor":
+        key = (size, round(top, 3), round(bottom, 3), round(left, 3), round(right, 3), round(blur_ratio, 3))
+        t = self._soft_mask_gpu_cache.get(key)
+        if t is None:
+            if len(self._soft_mask_gpu_cache) > 16:
+                self._soft_mask_gpu_cache.clear()
+            m_np = self._get_border_mask(size, top, bottom, left, right, blur_ratio)
+            t = torch.from_numpy(m_np.copy()).to("cuda", dtype=torch.float32)[None, None]
+            self._soft_mask_gpu_cache[key] = t
+        return t
+
+    @torch.inference_mode()
+    def swap_frame_nv12_gpu(
+        self,
+        nv12_gpu: "torch.Tensor",
+        h: int,
+        w: int,
+        source_latent_or_atlas: np.ndarray | FaceAtlas,
+        settings: SwapSettings,
+        *,
+        matrix: str = "bt709",
+        dt: float = 1.0 / 25.0,
+        out_hw: tuple[int, int] | None = None,
+    ) -> tuple["torch.Tensor", dict[str, Any]]:
+        """Full NV12-native GPU-resident swap pipeline (zero 4K RGB conversions!).
+
+        Overlaps `(inswapper -> upscale -> gpen256)` on the caller thread with
+        `dfl_xseg` on a dedicated single-thread executor (`self._xseg_pool`).
+        """
+        self.models.use_trt = settings.use_trt
+        self.models.execution_provider = settings.execution_provider
+        self.models.vram_budget_mb = settings.vram_budget_mb
+        self.tracker.detect_interval = settings.detect_interval
+        self.tracker.scene_cut_threshold = settings.scene_cut_threshold
+        self.kps_filter.min_cutoff = settings.smooth_min_cutoff
+        self.kps_filter.beta = settings.smooth_beta
+        self._ensure_static_sessions()
+
+        timings = {"detect": 0.0, "swap": 0.0, "restore": 0.0, "xseg": 0.0, "color": 0.0, "stabilize": 0.0, "realism": 0.0, "paste": 0.0}
+
+        # 1. Fast GPU luma scene-cut check (tiny strided slice of Y plane — zero RGB!)
+        t0 = time.perf_counter()
+        step = max(1, min(h, w) // 360)
+        y_thumb = F.adaptive_avg_pool2d(nv12_gpu[:h:step, :w:step].float()[None, None], (36, 64))[0, 0].cpu().numpy()
+        is_cut = False
+        if self.tracker._prev_thumb is not None:
+            if float(np.mean(np.abs(y_thumb - self.tracker._prev_thumb))) >= self.tracker.scene_cut_threshold:
+                is_cut = True
+        self.tracker._prev_thumb = y_thumb
+        if is_cut:
+            self.reset_temporal_state()
+
+        # 2. Detect / ROI track straight from NV12
+        detect_mode = "full"
+        chosen = None
+        actor_sim = -1.0
+        lock_vec, lock_thresh = _resolve_actor_lock(settings)
+        if self.tracker.should_full_detect():
+            canvas, det_scale = nv12_to_det640_rgb(nv12_gpu, h, w, matrix=matrix, out_canvas=self._det_canvas_gpu)
+            outs = self._static_det.run(canvas)
+            dets = self._decode_rf_outputs(outs, det_scale, settings.detect_score)
+            if lock_vec is not None and dets:
+                # Only convert ROI to CPU BGR when Actor Lock needs ArcFace embedding
+                best_d, best_sim = None, -1.0
+                for d in dets:
+                    bx = (max(0, int(d[0][0]) // 2 * 2), max(0, int(d[0][1]) // 2 * 2),
+                          min(w, (int(d[0][2]) + 1) // 2 * 2), min(h, (int(d[0][3]) + 1) // 2 * 2))
+                    if bx[2] - bx[0] >= 16 and bx[3] - bx[1] >= 16:
+                        crop_rgb = nv12_to_rgb_roi(nv12_gpu, h, w, bx, matrix=matrix)
+                        crop_bgr = crop_rgb[0].permute(1, 2, 0).flip(-1).byte().cpu().numpy()
+                        kps_local = d[1] - np.array([bx[0], bx[1]], dtype=np.float32)
+                        emb = self.extract_raw_arcface(crop_bgr, kps_local)
+                        sim = float(np.dot(emb, lock_vec))
+                        if sim >= lock_thresh and sim > best_sim:
+                            best_sim = sim
+                            best_d = d
+                chosen, actor_sim = best_d, (best_sim if best_d is not None else -1.0)
+            else:
+                chosen = self.tracker.pick_best_face(dets)
+            if chosen is not None:
+                self.tracker.update(chosen[0], chosen[1], full_detect=True)
+        elif settings.roi_tracking:
+            roi = self.tracker.get_roi(h, w, pad_ratio=0.7)
+            if roi is not None:
+                dets = self._detect_from_roi_gpu(nv12_gpu, h, w, roi, max(0.3, settings.detect_score - 0.1), matrix)
+                if dets:
+                    chosen = self.tracker.pick_best_face(dets)
+                    if chosen is not None:
+                        self.tracker.update(chosen[0], chosen[1], full_detect=False)
+                        detect_mode = "roi"
+            if chosen is None:
+                self.tracker.force_full_detect()
+
+        raw_bbox = chosen[0] if chosen is not None else None
+        raw_kps = chosen[1] if chosen is not None else None
+        tracked = self.robust_tracker.update(raw_bbox, raw_kps, dt=dt, smooth=settings.smooth_landmarks, scene_cut=is_cut)
+        timings["detect"] = (time.perf_counter() - t0) * 1000.0
+        if tracked is None:
+            if out_hw is not None and out_hw != (h, w):
+                nv12_gpu = downscale_nv12_gpu(nv12_gpu, h, w, out_hw[0], out_hw[1])
+            return nv12_gpu, {
+                "found": False, "detect_mode": "lost", "restorer": "none",
+                "face_px": 0.0, "actor_status": "none", "actor_sim": round(actor_sim, 3),
+                "timings_ms": timings,
+            }
+
+        bbox, kps, is_gap_filled = tracked
+        if is_gap_filled:
+            self.tracker.last_bbox = bbox.copy()
+            self.tracker.last_kps = kps.copy()
+            detect_mode = "gap_fill"
+
+        face_px = float(max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
+        target_yaw = estimate_yaw_signed(kps)
+        latent_512 = source_latent_or_atlas.query(target_yaw) if isinstance(source_latent_or_atlas, FaceAtlas) else source_latent_or_atlas
+        if self._last_latent_src_np is None or not np.array_equal(latent_512, self._last_latent_src_np):
+            self._last_latent_src_np = latent_512.copy()
+            self._last_latent_gpu = torch.from_numpy(latent_512.astype(np.float16).reshape(1, 512).copy()).to("cuda")
+
+        # 3. NV12-only-ROI crop + GPU single-pass align (256x256 canonical TRT canvas)
+        canvas_size = 256
+        mat_work = _estimate_affine_matrix(kps, canvas_size)
+        box = face_box(mat_work, canvas_size, h, w)
+        if (box[2] - box[0]) < 8 or (box[3] - box[1]) < 8:
+            if out_hw is not None and out_hw != (h, w):
+                nv12_gpu = downscale_nv12_gpu(nv12_gpu, h, w, out_hw[0], out_hw[1])
+            return nv12_gpu, {"found": False, "detect_mode": detect_mode, "restorer": "none", "face_px": round(face_px, 1), "timings_ms": timings}
+
+        roi_rgb = nv12_to_rgb_roi(nv12_gpu, h, w, box, matrix=matrix)  # (1, 3, bh, bw) [0..255]
+        # Shift input coordinates: x_full = x_roi + [box_x, box_y] -> t_roi = M[:, :2] @ box[:2] + t
+        mat_roi = mat_work.copy()
+        mat_roi[0, 2] = mat_work[0, 0] * box[0] + mat_work[0, 1] * box[1] + mat_work[0, 2]
+        mat_roi[1, 2] = mat_work[1, 0] * box[0] + mat_work[1, 1] * box[1] + mat_work[1, 2]
+        # Warp to 256x256 RGB [0..1] on GPU
+        orig_work_01 = warp_gpu(roi_rgb, mat_roi, (canvas_size, canvas_size), padding="zeros") * (1.0 / 255.0)
+        orig_128_fp16 = F.interpolate(orig_work_01, size=(128, 128), mode="bilinear", align_corners=False).half()
+
+        # Launch `dfl_xseg` IMMEDIATELY on dedicated thread — hides 100% of XSeg behind inswapper + gpen256!
+        use_xseg = bool(settings.use_xseg_mask and getattr(settings, "xseg_enabled", True))
+        fut_xseg = None
+        if use_xseg and self._xseg_pool is not None:
+            orig_bgr_nhwc = orig_work_01.flip(1).permute(0, 2, 3, 1).contiguous()
+            fut_xseg = self._xseg_pool.submit(self._run_xseg_static_gpu, orig_bgr_nhwc)
+
+        # 4. Inswapper (fixed-address StaticGpuSession)
+        t0 = time.perf_counter()
+        swapped_128 = self._static_inswap.run(target=orig_128_fp16, source=self._last_latent_gpu)
+        swapped_work_01 = F.interpolate(swapped_128.float(), size=(canvas_size, canvas_size), mode="bicubic", align_corners=False).clamp_(0.0, 1.0)
+        timings["swap"] = (time.perf_counter() - t0) * 1000.0
+
+        # 5. Perceptual budget + Closed-eye GPEN guard + GPEN-256 restore
+        orig_sharp = compute_sharpness_gpu(orig_work_01)
+        restorer_key = self.models.choose_restorer(settings.restorer_mode, face_px, mid_px=settings.adaptive_mid_px, high_px=9999)
+        if restorer_key in ("gfpgan512", "gpen512"):
+            restorer_key = "gpen256"  # keep GPU-resident fast path strictly on TRT FP16 GPEN-256
+        if settings.perceptual_budget and settings.restorer_mode == "adaptive" and restorer_key is not None:
+            if perceptual_should_skip_restorer(face_px, orig_sharp):
+                restorer_key = None
+
+        closed_eye_score = detect_closed_eyes_score_gpu(orig_work_01)
+        t0 = time.perf_counter()
+        if restorer_key == "gpen256" and settings.restorer_blend > 0.0:
+            ramp = float(np.clip((face_px - 90.0) / 60.0, 0.0, 1.0)) if settings.restorer_mode == "adaptive" else 1.0
+            alpha_r = float(np.clip(settings.restorer_blend, 0.0, 1.0)) * ramp
+            if closed_eye_score > 0.15:
+                alpha_r *= max(0.18, 1.0 - closed_eye_score * 0.82)
+            if alpha_r > 0.02:
+                gpen_in = (swapped_work_01 * 2.0 - 1.0)
+                restored = (self._static_gpen.run(input=gpen_in) + 1.0) * 0.5
+                swapped_work_01 = torch.lerp(swapped_work_01, restored.clamp_(0.0, 1.0), alpha_r)
+        timings["restore"] = (time.perf_counter() - t0) * 1000.0
+
+        # 6. Collect overlapped XSeg result + GPU hole fill + mask EMA + erode/blur
+        t0 = time.perf_counter()
+        mask = self._get_border_mask_gpu(
+            canvas_size, settings.mask_top, settings.mask_bottom, settings.mask_left, settings.mask_right, settings.mask_blur
+        )
+        if fut_xseg is not None:
+            xseg = fut_xseg.result()
+            xseg = close_mask_holes_gpu(xseg, k=11)
+            if settings.temporal_stabilize and settings.mask_temporal_ema > 0.0:
+                if self._gpu_mask_prev is not None and self._gpu_mask_prev.shape == xseg.shape:
+                    b_prev = float(np.clip(settings.mask_temporal_ema, 0.0, 0.85))
+                    diff = (xseg - self._gpu_mask_prev).abs()
+                    eff = torch.where(diff > 0.28, torch.zeros_like(diff), torch.full_like(diff, b_prev))
+                    xseg = xseg * (1.0 - eff) + self._gpu_mask_prev * eff
+                self._gpu_mask_prev = xseg.clone()
+            mask = mask * xseg
+        if settings.diff_threshold > 0.0:
+            diff = (swapped_work_01 - orig_work_01).abs().mean(dim=1, keepdim=True)
+            dm = (diff / max(0.01, float(settings.diff_threshold))).clamp_(0.0, 1.0)
+            mask = mask * refine_mask_gpu(dm, erode_px=0, blur_px=7)
+        mouth_strength = float(np.clip(settings.restore_mouth, 0.0, 1.0))
+        if getattr(settings, "mouth_mask_preserve", False) and mouth_strength < 0.01:
+            mouth_strength = 0.85
+        if mouth_strength > 0.0:
+            kps_aligned = (mat_work[:, :2] @ kps.T).T + mat_work[:, 2]
+            mm = torch.from_numpy(_create_mouth_restore_mask(canvas_size, kps_aligned)).to("cuda")[None, None]
+            mask = mask * (1.0 - mm * mouth_strength)
+        erode_px = int(getattr(settings, "mask_erode", 0))
+        blur_px = int(getattr(settings, "mask_blur_px", 0))
+        if erode_px != 0 or blur_px > 0:
+            mask = refine_mask_gpu(mask, erode_px=erode_px, blur_px=blur_px)
+        timings["xseg"] = (time.perf_counter() - t0) * 1000.0
+
+        # 7. GPU LAB color match
+        t0 = time.perf_counter()
+        if settings.color_match_lab:
+            swapped_work_01 = color_match_lab_gpu(swapped_work_01, orig_work_01, mask, self.lab_smoother, settings.color_match_ema)
+        timings["color"] = (time.perf_counter() - t0) * 1000.0
+
+        # 8. GPU photometric motion-guarded deflicker (~0.15 ms!)
+        t0 = time.perf_counter()
+        if settings.temporal_stabilize and settings.temporal_flow_blend > 0.0:
+            swapped_work_01 = self.deflicker_gpu.stabilize(
+                swapped_work_01, orig_work_01, mask, strength=settings.temporal_flow_blend
+            )
+        timings["stabilize"] = (time.perf_counter() - t0) * 1000.0
+
+        # 9. GPU Realism Pass
+        self._frame_counter += 1
+        t0 = time.perf_counter()
+        if settings.realism_pass:
+            self._grain_call_count += 1
+            if self._grain_call_count == 1 or (self._grain_call_count % 15) == 0:
+                patch = orig_work_01[0, 1, 96:160, 96:160]
+                blur_p = F.avg_pool2d(patch[None, None], 3, stride=1, padding=1)[0, 0]
+                self._grain_sigma_ema = float((patch - blur_p).abs().median().item() * 255.0 * 1.4826)
+            swapped_work_01 = realism_pass_gpu(
+                swapped_work_01, orig_work_01, mask,
+                relight_strength=settings.relight_strength,
+                grain_strength=settings.grain_strength,
+                match_sharpness=settings.match_sharpness,
+                eye_catchlight=True,
+                closed_eye_score=closed_eye_score,
+                orig_sharp=orig_sharp,
+                frame_idx=self._frame_counter,
+                grain_bank_np=_GRAIN_CACHE.bank,
+                grain_sigma=min(10.0, self._grain_sigma_ema),
+            )
+        timings["realism"] = (time.perf_counter() - t0) * 1000.0
+
+        # 10. GPU ROI inverse warp & in-place NV12 paste (BT.709 TV clamped!)
+        t0 = time.perf_counter()
+        yaw_factor = _compute_yaw_factor(kps) if settings.angle_aware_blend else 1.0
+        strength = float(np.clip(settings.swap_strength * yaw_factor, 0.0, 1.0))
+        mask_2d = mask * strength
+        if abs(target_yaw) > 0.35:
+            xs = torch.linspace(0.0, 1.0, canvas_size, device="cuda", dtype=torch.float32)
+            taper = (xs / 0.28).clamp(0.0, 1.0) if target_yaw > 0 else ((1.0 - xs) / 0.28).clamp(0.0, 1.0)
+            mask_2d = mask_2d * taper.view(1, 1, 1, -1)
+
+        inv_roi = cv2.invertAffineTransform(mat_roi)
+        bh, bw = box[3] - box[1], box[2] - box[0]
+        warped_rgb = warp_gpu(swapped_work_01 * 255.0, inv_roi, (bh, bw), padding="border")
+        warped_mask = warp_gpu(mask_2d, inv_roi, (bh, bw), padding="zeros").clamp_(0.0, 1.0)
+        paste_rgb_into_nv12_bt709_tv(nv12_gpu, h, warped_rgb, warped_mask, box, matrix=matrix)
+        if out_hw is not None and out_hw != (h, w):
+            nv12_gpu = downscale_nv12_gpu(nv12_gpu, h, w, out_hw[0], out_hw[1])
+        timings["paste"] = (time.perf_counter() - t0) * 1000.0
+
+        if is_gap_filled or abs(target_yaw) > 0.45:
+            actor_status = "borderline"
+        elif lock_vec is not None and actor_sim >= 0.0 and actor_sim < (lock_thresh + 0.08):
+            actor_status = "borderline"
+        else:
+            actor_status = "locked"
+
+        return nv12_gpu, {
+            "found": True,
+            "detect_mode": detect_mode,
+            "restorer": restorer_key or "none",
+            "face_px": round(face_px, 1),
+            "yaw_factor": round(yaw_factor, 2),
+            "target_yaw": round(target_yaw, 2),
+            "actor_status": actor_status,
+            "actor_sim": round(actor_sim, 3),
+            "backends": self.models.backend_report(),
+            "timings_ms": timings,
         }

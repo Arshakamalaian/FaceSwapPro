@@ -120,6 +120,7 @@ def apply_realism_pass(
     grain_strength: float = 0.35,
     match_sharpness: bool = True,
     eye_catchlight: bool = True,
+    closed_eye_score: float = 0.0,
     frame_idx: int = 0,
     orig_sharp: float | None = None,
     rng: np.random.Generator | None = None,
@@ -153,15 +154,16 @@ def apply_realism_pass(
         gain = 1.0 + w_rel * (ratio_full - 1.0) * m
         out = out * gain
 
-    # 3. Corneal Eye Catchlight Screen-Blend (keeps eyes alive & locked to room lights)
-    if eye_catchlight:
+    # 3. Corneal Eye Catchlight Screen-Blend (suppressed when target eyes are closed!)
+    catch_scale = max(0.0, 1.0 - float(closed_eye_score) * 1.4)
+    if eye_catchlight and catch_scale > 0.05:
         key = (h, w)
         eye_mask = _EYE_MASK_CACHE.get(key)
         if eye_mask is None:
             eye_mask = _eye_catchlight_box_mask(h, w)
             _EYE_MASK_CACHE[key] = eye_mask
         t_luma_full = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        catch = np.clip((t_luma_full - 224.0) / 31.0, 0.0, 1.0) * eye_mask * 0.85
+        catch = np.clip((t_luma_full - 224.0) / 31.0, 0.0, 1.0) * eye_mask * (0.85 * catch_scale)
         if catch.max() > 0.05:
             c3 = catch[..., np.newaxis]
             norm_out = np.clip(out / 255.0, 0.0, 1.0)

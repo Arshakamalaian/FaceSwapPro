@@ -54,13 +54,13 @@ class SwapSettings:
     grain_strength: float = 0.35          # Real camera grain re-injection (0..1.5)
     match_sharpness: bool = True          # Match swapped face softness to target motion blur
 
-    # Masking & Blending
-    mask_top: float = 0.08                # Top border margin (0.0 .. 0.40)
-    mask_bottom: float = 0.08             # Bottom border margin (0.0 .. 0.40)
+    # Masking & Blending (tuned defaults prevent source-bangs forehead smudge & jaw seam scar)
+    mask_top: float = 0.21                # Top border margin (0.0 .. 0.40; hides source bangs bleed)
+    mask_bottom: float = 0.10             # Bottom border margin (0.0 .. 0.40)
     mask_left: float = 0.08               # Left border margin (0.0 .. 0.40)
     mask_right: float = 0.08              # Right border margin (0.0 .. 0.40)
     mask_blur: float = 0.14               # Border Gaussian feather ratio (0.02 .. 0.35)
-    mask_erode: int = 0                   # Mask erosion/dilation px (-20..+20; positive erodes)
+    mask_erode: int = 2                   # Mask erosion/dilation px (-20..+20; positive trims jaw seam)
     mask_blur_px: int = 11                # Refined mask Gaussian blur px (0..40)
     diff_threshold: float = 0.0           # VisoMaster differencing (0.0=off, 0.01..0.35)
     restore_mouth: float = 0.0            # Blend original inner-mouth/teeth back (0.0..1.0)

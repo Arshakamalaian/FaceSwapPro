@@ -41,6 +41,7 @@ from core.video_exporter import (
     find_ffmpeg,
     probe_hw_decoders,
 )
+from core.zero_pipe_io import ZeroPipeNvdecDecoder, ZeroPipeNvencEncoder
 
 
 def _read_exact_into(stream, buf: np.ndarray) -> bool:
@@ -200,6 +201,12 @@ def _concat_chunks_and_mux(
             lf.write(f"file '{escaped}'\n")
 
     mov_flags = "+faststart+disable_chpl+write_colr+negative_cts_offsets"
+    color_tags = [
+        "-colorspace", "bt709",
+        "-color_primaries", "bt709",
+        "-color_trc", "bt709",
+        "-color_range", "tv",
+    ]
     cmd = [ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0", "-i", str(list_file)]
     if keep_audio:
         # Try lossless audio stream copy first (zero AAC priming drift/clicks)
@@ -207,6 +214,7 @@ def _concat_chunks_and_mux(
             "-ss", f"{max(0.0, start_time):.6f}", "-to", f"{stop_time:.6f}", "-i", str(source_video),
             "-map", "0:v:0", "-map", "1:a:0?",
             "-c:v", "copy", "-c:a", "copy", "-shortest",
+            *color_tags,
             "-movflags", mov_flags, str(output_path),
         ]
         proc = subprocess.run(cmd_copy, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
@@ -216,7 +224,7 @@ def _concat_chunks_and_mux(
         cmd += ["-map", "0:v:0", "-map", "1:a:0?", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-shortest"]
     else:
         cmd += ["-c:v", "copy"]
-    cmd += ["-movflags", mov_flags, str(output_path)]
+    cmd += [*color_tags, "-movflags", mov_flags, str(output_path)]
 
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace")
     if proc.returncode != 0 or not output_path.is_file():
@@ -410,6 +418,150 @@ class _HwFrameReader:
 
 # Backwards-compatible alias
 _NvdecFrameReader = _HwFrameReader
+
+
+def _process_segment_zero_pipe(
+    engine: FaceSwapperEngine,
+    atlas,
+    zp_dec: ZeroPipeNvdecDecoder,
+    seg_start: int,
+    seg_end: int,
+    out_file: Path,
+    out_w: int,
+    out_h: int,
+    swap_cfg: SwapSettings,
+    exp_cfg: ExportSettings,
+    cancel_event: mp.Event,
+    on_frame_done,
+    pause_event: mp.Event | None = None,
+    preroll_frames: int = 12,
+) -> tuple[bool, int, str]:
+    """3-stage zero-pipe GPU segment processor: NVDEC -> NV12-ROI GPU swap -> NVENC."""
+    if preroll_frames > 0:
+        engine.reset_temporal_state()
+    roll_start = max(0, seg_start - preroll_frames) if seg_start > 0 else 0
+    dt = 1.0 / max(1e-3, zp_dec.fps)
+    out_hw = (out_h, out_w) if (out_h != zp_dec.height or out_w != zp_dec.width) else None
+
+    zp_enc = ZeroPipeNvencEncoder(
+        out_file,
+        out_w,
+        out_h,
+        zp_dec.fps_frac,
+        encoder=exp_cfg.encoder,
+        preset=exp_cfg.nvenc_preset,
+        quality=exp_cfg.quality,
+    )
+    if not zp_enc.active:
+        raise RuntimeError("ZeroPipeNvencEncoder failed to initialize")
+    enc_label = zp_enc.encoder_label
+
+    dec_q: queue.Queue = queue.Queue(maxsize=3)
+    enc_q: queue.Queue = queue.Queue(maxsize=3)
+    stop_ev = threading.Event()
+    errors: list[BaseException] = []
+
+    def _offer(q: queue.Queue, item) -> None:
+        while not stop_ev.is_set() and not cancel_event.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return
+            except queue.Full:
+                continue
+
+    def _decode_worker() -> None:
+        try:
+            for f_idx in range(roll_start, seg_end + 1):
+                if stop_ev.is_set() or cancel_event.is_set():
+                    break
+                t = zp_dec.get_frame(f_idx)
+                if t is None:
+                    break
+                _offer(dec_q, (f_idx, t))
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            _offer(dec_q, None)
+
+    def _encode_worker() -> None:
+        try:
+            while not stop_ev.is_set():
+                try:
+                    item = enc_q.get(timeout=0.15)
+                except queue.Empty:
+                    if cancel_event.is_set():
+                        break
+                    continue
+                if item is None:
+                    break
+                zp_enc.write(item)
+        except BaseException as exc:
+            errors.append(exc)
+
+    dec_t = threading.Thread(target=_decode_worker, daemon=True)
+    enc_t = threading.Thread(target=_encode_worker, daemon=True)
+    dec_t.start()
+    enc_t.start()
+
+    count = 0
+    try:
+        while True:
+            if cancel_event.is_set():
+                stop_ev.set()
+                dec_t.join(timeout=2)
+                enc_t.join(timeout=2)
+                zp_enc.finalize(cancel=True)
+                return False, count, enc_label
+            if pause_event is not None:
+                while not pause_event.is_set() and not cancel_event.is_set():
+                    time.sleep(0.1)
+                if cancel_event.is_set():
+                    stop_ev.set()
+                    dec_t.join(timeout=2)
+                    enc_t.join(timeout=2)
+                    zp_enc.finalize(cancel=True)
+                    return False, count, enc_label
+            try:
+                item = dec_q.get(timeout=0.2)
+            except queue.Empty:
+                if errors:
+                    break
+                continue
+            if item is None:
+                break
+            f_idx, nv12_gpu = item
+            out_nv12, meta = engine.swap_frame_nv12_gpu(
+                nv12_gpu,
+                zp_dec.height,
+                zp_dec.width,
+                atlas,
+                swap_cfg,
+                matrix=zp_dec.matrix,
+                dt=dt,
+                out_hw=out_hw,
+            )
+            if f_idx >= seg_start:
+                _offer(enc_q, out_nv12)
+                count += 1
+                on_frame_done(meta, enc_label)
+
+        _offer(enc_q, None)
+        dec_t.join(timeout=5)
+        enc_t.join(timeout=30)
+        if errors:
+            raise RuntimeError(f"ZeroPipe worker error: {errors[0]}") from errors[0]
+        expected = seg_end - seg_start + 1
+        allowed_short = 3 if seg_end >= zp_dec.num_frames - 1 else 0
+        if count < expected - allowed_short:
+            raise RuntimeError(f"ZeroPipe returned {count}/{expected} frames for {seg_start}-{seg_end}.")
+        zp_enc.finalize(cancel=False)
+        return True, count, enc_label
+    except Exception:
+        stop_ev.set()
+        dec_t.join(timeout=2)
+        enc_t.join(timeout=5)
+        zp_enc.finalize(cancel=True)
+        raise
 
 
 def _process_segment(
@@ -643,9 +795,27 @@ def export_worker_main(
         width, height, fps, fps_str, total_video_frames = _probe_video_meta(target_video_path)
         codec_hint = detect_video_codec(target_video_path)
         color_vf = bt709_decode_filter(target_video_path, width, height)
+
+        # Phase 2 Zero-Pipe GPU fast-path (PyNvVideoCodec NVDEC -> NV12-only-ROI -> NVENC)
+        zp_dec: ZeroPipeNvdecDecoder | None = None
+        can_zero_pipe = (
+            swap_cfg.execution_provider not in ("cpu",)
+            and exp_cfg.encoder in ("nvenc_h264", "nvenc_hevc")
+            and swap_cfg.restorer_mode not in ("gfpgan512", "gpen512")
+        )
+        if can_zero_pipe:
+            cand_zp = ZeroPipeNvdecDecoder(target_video_path)
+            if cand_zp.active:
+                zp_dec = cand_zp
+                width, height = zp_dec.width, zp_dec.height
+                fps = zp_dec.fps
+                fps_str = f"{zp_dec.fps_frac.numerator}/{zp_dec.fps_frac.denominator}"
+                if zp_dec.num_frames > 0:
+                    total_video_frames = zp_dec.num_frames
+
         log_info(
             f"Video metadata: {width}x{height} {fps:.3f}fps ({fps_str}) frames={total_video_frames} "
-            f"codec={codec_hint or 'unknown'} color_vf={color_vf or 'native'}"
+            f"codec={codec_hint or 'unknown'} zero_pipe={zp_dec is not None} color_vf={color_vf or 'native'}"
         )
 
         try:
@@ -735,18 +905,42 @@ def export_worker_main(
                         })
 
                 preroll = 0 if warm else 12
-                completed, _cnt, _enc = _process_segment(
-                    engine, atlas, cap, s_f, e_f, seg_file,
-                    width, height, out_w, out_h, fps, fps_str,
-                    swap_cfg, exp_cfg, cancel_event, _on_frame,
-                    pause_event=pause_event,
-                    preroll_frames=preroll,
-                    video_path=target_video_path,
-                    prefs=prefs,
-                    codec_hint=codec_hint,
-                    color_vf=color_vf,
-                    total_frames=total_video_frames,
-                )
+                if zp_dec is not None:
+                    try:
+                        completed, _cnt, _enc = _process_segment_zero_pipe(
+                            engine, atlas, zp_dec, s_f, e_f, seg_file,
+                            out_w, out_h, swap_cfg, exp_cfg, cancel_event, _on_frame,
+                            pause_event=pause_event, preroll_frames=preroll,
+                        )
+                    except Exception as zp_exc:
+                        log_warning(f"ZeroPipe segment failed ({zp_exc}); falling back to FFmpeg pipe path.")
+                        zp_dec.close()
+                        zp_dec = None
+                        completed, _cnt, _enc = _process_segment(
+                            engine, atlas, cap, s_f, e_f, seg_file,
+                            width, height, out_w, out_h, fps, fps_str,
+                            swap_cfg, exp_cfg, cancel_event, _on_frame,
+                            pause_event=pause_event,
+                            preroll_frames=12,
+                            video_path=target_video_path,
+                            prefs=prefs,
+                            codec_hint=codec_hint,
+                            color_vf=color_vf,
+                            total_frames=total_video_frames,
+                        )
+                else:
+                    completed, _cnt, _enc = _process_segment(
+                        engine, atlas, cap, s_f, e_f, seg_file,
+                        width, height, out_w, out_h, fps, fps_str,
+                        swap_cfg, exp_cfg, cancel_event, _on_frame,
+                        pause_event=pause_event,
+                        preroll_frames=preroll,
+                        video_path=target_video_path,
+                        prefs=prefs,
+                        codec_hint=codec_hint,
+                        color_vf=color_vf,
+                        total_frames=total_video_frames,
+                    )
                 warm = True
                 if not completed:
                     emit({
@@ -800,6 +994,8 @@ def export_worker_main(
             })
             log_info(f"Worker finished job={job_id} -> {final_file} ({time.perf_counter() - t_start:.1f}s)")
         finally:
+            if zp_dec is not None:
+                zp_dec.close()
             if cap is not None:
                 cap.release()
     except Exception as exc:
@@ -814,6 +1010,10 @@ def export_worker_main(
         })
     finally:
         if engine is not None:
+            try:
+                engine.close()
+            except Exception:
+                pass
             try:
                 engine.models.unload_all()
             except Exception:
