@@ -1,0 +1,799 @@
+"""Clean, easy-to-read face-swapping pipeline (Headless, no Qt).
+
+Pipeline for each video frame:
+  1. Scene-cut check & FaceTracker decide: full-frame detect, ROI crop detect, or tracked reuse
+  2. One-Euro filter smooths the 5-point landmarks (eliminates jitter)
+  3. FaceAtlas picks nearest-angle embedding via SLERP (falls back seamlessly to 1 photo)
+  4. Warp face to 128x128 and run inswapper_128.fp16 (TRT FP16)
+  5. Perceptual Budget + Adaptive Restorer (skip <110px or blurry, GPEN-256 TRT FP16, GFPGAN-512 close-ups)
+  6. Optional DFL XSeg mask (TRT FP16 — keeps hair, glasses, hands clean)
+  7. Optional fast LUT Reinhard LAB color match with EMA smoothing
+  8. Optional zero-AI Realism Pass (high-pass relight, camera grain, motion-blur match)
+  9. Angle-aware soft blend + FAST ROI-only paste back (zero black borders)
+"""
+
+from __future__ import annotations
+
+import time
+from pathlib import Path
+from typing import Any
+
+import cv2
+import numpy as np
+
+try:
+    import torch
+    _HAS_CUDA_TORCH = bool(torch.cuda.is_available())
+except Exception:
+    torch = None  # type: ignore
+    _HAS_CUDA_TORCH = False
+
+from config import EMBEDDINGS_CACHE_DIR, MODELS_DIR, TRT_CACHE_DIR, SwapSettings
+from core.embedding_cache import EmbeddingCache
+from core.face_atlas import AtlasEntry, FaceAtlas
+from core.model_manager import ModelManager
+from core.realism import (
+    apply_realism_pass,
+    compute_sharpness,
+    estimate_yaw_signed,
+    perceptual_should_skip_restorer,
+)
+from core.smoothing import EMAStatsSmoother, OneEuroFilter, RobustLandmarkTracker
+from core.tracker import FaceTracker
+
+
+# Standard ArcFace 112x112 5-point reference landmarks
+ARCFACE_DST_112 = np.array(
+    [
+        [38.2946, 51.6963],
+        [73.5318, 51.5014],
+        [56.0252, 71.7366],
+        [41.5493, 92.3655],
+        [70.7299, 92.2041],
+    ],
+    dtype=np.float32,
+)
+
+# Output names for det_10g.onnx (strides 8, 16, 32)
+_RF_SCORES = ("448", "471", "494")
+_RF_BBOXES = ("451", "474", "497")
+_RF_KPSS = ("454", "477", "500")
+_RF_STRIDES = (8, 16, 32)
+
+
+def _estimate_affine_matrix(kps: np.ndarray, size: int) -> np.ndarray:
+    """Similarity transform mapping 5 face landmarks onto an aligned square crop."""
+    scale = size / 112.0
+    if size in (128, 256, 512):
+        dst = ARCFACE_DST_112.copy() * (size / 128.0)
+        dst[:, 0] += 8.0 * (size / 128.0)
+    else:
+        dst = ARCFACE_DST_112 * scale
+    mat, _ = cv2.estimateAffinePartial2D(kps.astype(np.float32), dst, method=cv2.LMEDS)
+    if mat is None:
+        raise RuntimeError("Failed to compute face alignment matrix.")
+    return mat.astype(np.float32)
+
+
+def _nms(boxes: np.ndarray, scores: np.ndarray, thresh: float = 0.4) -> list[int]:
+    if len(boxes) == 0:
+        return []
+    x1, y1, x2, y2 = boxes[:, 0], boxes[:, 1], boxes[:, 2], boxes[:, 3]
+    areas = np.maximum(0.0, x2 - x1 + 1.0) * np.maximum(0.0, y2 - y1 + 1.0)
+    order = scores.argsort()[::-1]
+    keep: list[int] = []
+    while order.size > 0:
+        i = int(order[0])
+        keep.append(i)
+        if order.size == 1:
+            break
+        xx1 = np.maximum(x1[i], x1[order[1:]])
+        yy1 = np.maximum(y1[i], y1[order[1:]])
+        xx2 = np.minimum(x2[i], x2[order[1:]])
+        yy2 = np.minimum(y2[i], y2[order[1:]])
+        w = np.maximum(0.0, xx2 - xx1 + 1.0)
+        h = np.maximum(0.0, yy2 - yy1 + 1.0)
+        inter = w * h
+        ovr = inter / np.maximum(1e-6, areas[i] + areas[order[1:]] - inter)
+        order = order[np.where(ovr <= thresh)[0] + 1]
+    return keep
+
+
+def _create_border_mask(
+    size: int,
+    top: float = 0.08,
+    bottom: float = 0.08,
+    left: float = 0.08,
+    right: float = 0.08,
+    blur_ratio: float = 0.14,
+) -> np.ndarray:
+    """VisoMaster-style 4-side adjustable border mask with strict zero outer ring."""
+    mask = np.zeros((size, size), dtype=np.float32)
+    t = max(4, int(round(size * np.clip(top, 0.0, 0.42))))
+    b = max(4, int(round(size * np.clip(bottom, 0.0, 0.42))))
+    l = max(4, int(round(size * np.clip(left, 0.0, 0.42))))
+    r = max(4, int(round(size * np.clip(right, 0.0, 0.42))))
+    if (size - b) > t and (size - r) > l:
+        mask[t:size - b, l:size - r] = 1.0
+    k = max(3, int(round(size * np.clip(blur_ratio, 0.02, 0.40))) | 1)
+    mask = cv2.GaussianBlur(mask, (k, k), 0)
+    ring = max(4, int(round(size * 0.03)))
+    mask[:ring, :] = mask[-ring:, :] = mask[:, :ring] = mask[:, -ring:] = 0.0
+    return np.clip(mask, 0.0, 1.0)
+
+
+def _create_soft_square_mask(size: int, blur_ratio: float = 0.14, margin_ratio: float = 0.08) -> np.ndarray:
+    return _create_border_mask(size, margin_ratio, margin_ratio, margin_ratio, margin_ratio, blur_ratio)
+
+
+def _create_mouth_restore_mask(size: int, kps_aligned: np.ndarray) -> np.ndarray:
+    """Feathered inner-mouth ellipse preserving real teeth and mouth cavity."""
+    ml, mr = kps_aligned[3], kps_aligned[4]
+    cx = float(0.5 * (ml[0] + mr[0]))
+    cy = float(0.5 * (ml[1] + mr[1]))
+    mouth_w = float(np.linalg.norm(mr - ml))
+    rx = max(4, int(round(mouth_w * 0.46)))
+    ry = max(3, int(round(mouth_w * 0.24)))
+    mask = np.zeros((size, size), dtype=np.float32)
+    cv2.ellipse(mask, (int(round(cx)), int(round(cy))), (rx, ry), 0, 0, 360, 1.0, -1)
+    k = max(3, int(round(size * 0.035)) | 1)
+    return np.clip(cv2.GaussianBlur(mask, (k, k), 0), 0.0, 1.0)
+
+
+def _compute_yaw_factor(kps: np.ndarray) -> float:
+    asym = abs(estimate_yaw_signed(kps))
+    if asym <= 0.25:
+        return 1.0
+    return float(np.clip(1.0 - (asym - 0.25) * 0.55, 0.72, 1.0))
+
+
+class FaceSwapperEngine:
+    """Stateful video/image face-swapping engine."""
+
+    def __init__(
+        self,
+        models_dir: Path = MODELS_DIR,
+        trt_cache_dir: Path = TRT_CACHE_DIR,
+        embeddings_cache_dir: Path = EMBEDDINGS_CACHE_DIR,
+        *,
+        use_trt: bool = True,
+        vram_budget_mb: int = 4500,
+        execution_provider: str = "auto",
+    ):
+        self.models = ModelManager(
+            models_dir=models_dir,
+            trt_cache_dir=trt_cache_dir,
+            use_trt=use_trt,
+            vram_budget_mb=vram_budget_mb,
+            execution_provider=execution_provider,
+        )
+        self.emb_cache = EmbeddingCache(embeddings_cache_dir)
+        self.tracker = FaceTracker()
+        self.kps_filter = OneEuroFilter()
+        self.robust_tracker = RobustLandmarkTracker(self.kps_filter, max_gap_frames=4, vel_decay=0.70, max_jump_ratio=0.38)
+        self.lab_smoother = EMAStatsSmoother()
+        self._rng = np.random.default_rng(42)
+
+        self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
+        self._soft_mask_cache: dict[tuple, np.ndarray] = {}
+        self._frame_counter: int = 0
+
+        # Concurrent CUDA streams to overlap gpen256 restoration || dfl_xseg masking
+        self._stream_restore = torch.cuda.Stream() if _HAS_CUDA_TORCH else None
+        self._stream_xseg = torch.cuda.Stream() if _HAS_CUDA_TORCH else None
+
+    def _run_ort_gpu(
+        self,
+        sess,
+        inputs_gpu: dict[str, "torch.Tensor"],
+        output_name: str,
+        out_shape: tuple[int, ...],
+        out_np_dtype: np.dtype,
+        out_torch_dtype: "torch.dtype",
+    ) -> "torch.Tensor":
+        """Zero-copy ORT IOBinding directly onto PyTorch CUDA tensors."""
+        io = sess.io_binding()
+        for name, t in inputs_gpu.items():
+            tc = t.contiguous()
+            np_dt = np.float16 if tc.dtype == torch.float16 else np.float32
+            io.bind_input(
+                name=name,
+                device_type="cuda",
+                device_id=0,
+                element_type=np_dt,
+                shape=tuple(tc.shape),
+                buffer_ptr=tc.data_ptr(),
+            )
+        out = torch.empty(out_shape, dtype=out_torch_dtype, device="cuda")
+        io.bind_output(
+            name=output_name,
+            device_type="cuda",
+            device_id=0,
+            element_type=out_np_dtype,
+            shape=out_shape,
+            buffer_ptr=out.data_ptr(),
+        )
+        sess.run_with_iobinding(io)
+        return out
+
+    def reset_temporal_state(self) -> None:
+        self.tracker.reset()
+        self.robust_tracker.reset()
+        self.lab_smoother.reset()
+
+    def _get_anchors(self, feat_h: int, feat_w: int, stride: int) -> np.ndarray:
+        key = (feat_h, feat_w, stride)
+        if key not in self._anchor_cache:
+            ac = np.stack(np.mgrid[:feat_h, :feat_w][::-1], axis=-1).astype(np.float32)
+            ac = (ac * stride).reshape((-1, 2))
+            ac = np.stack([ac, ac], axis=1).reshape((-1, 2))
+            self._anchor_cache[key] = ac
+        return self._anchor_cache[key]
+
+    def _get_border_mask(
+        self, size: int, top: float, bottom: float, left: float, right: float, blur_ratio: float
+    ) -> np.ndarray:
+        key = (size, round(top, 3), round(bottom, 3), round(left, 3), round(right, 3), round(blur_ratio, 3))
+        if key not in self._soft_mask_cache:
+            if len(self._soft_mask_cache) > 16:
+                self._soft_mask_cache.clear()
+            self._soft_mask_cache[key] = _create_border_mask(size, top, bottom, left, right, blur_ratio)
+        return self._soft_mask_cache[key]
+
+    def extract_raw_arcface(self, img_bgr: np.ndarray, kps: np.ndarray) -> np.ndarray:
+        """Compute unit-normalized 512-d ArcFace embedding for Multi-Face Target Lock."""
+        mat_112, _ = cv2.estimateAffinePartial2D(kps.astype(np.float32), ARCFACE_DST_112, method=cv2.LMEDS)
+        crop_112 = cv2.warpAffine(img_bgr, mat_112, (112, 112), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        blob = (crop_112.astype(np.float32) - 127.5) / 127.5
+        blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...].copy()
+        sess = self.models.get_session("arcface", allow_trt=True, input_tag="s112")
+        emb = sess.run(["683"], {"input.1": blob})[0].reshape(-1).astype(np.float32)
+        emb /= max(1e-6, float(np.linalg.norm(emb)))
+        return emb
+
+    def lock_target_face(self, img_bgr: np.ndarray, score_thresh: float = 0.45) -> list[float]:
+        """Extract normalized 512-d ArcFace vector of the primary face in `img_bgr`."""
+        faces = self.detect_faces(img_bgr, score_thresh=score_thresh)
+        if not faces:
+            raise ValueError("No face detected in the current frame to lock.")
+        _bbox, kps, _sc = max(faces, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1]))
+        return self.extract_raw_arcface(img_bgr, kps).tolist()
+
+    def _pick_with_target_lock(
+        self,
+        img_bgr: np.ndarray,
+        dets: list[tuple[np.ndarray, np.ndarray, float]],
+        lock_vec: np.ndarray,
+        min_sim: float,
+    ) -> tuple[np.ndarray, np.ndarray, float] | None:
+        best = None
+        best_sim = -1.0
+        for d in dets:
+            emb = self.extract_raw_arcface(img_bgr, d[1])
+            sim = float(np.dot(emb, lock_vec))
+            if sim >= min_sim and sim > best_sim:
+                best_sim = sim
+                best = d
+        return best
+
+    # ---- Detection ---------------------------------------------------------------
+
+    def detect_faces(self, img_bgr: np.ndarray, score_thresh: float = 0.5) -> list[tuple[np.ndarray, np.ndarray, float]]:
+        input_size = 640
+        h, w = img_bgr.shape[:2]
+        im_ratio = float(h) / max(1.0, float(w))
+        if im_ratio > 1.0:
+            new_h = input_size
+            new_w = max(1, int(new_h / im_ratio))
+        else:
+            new_w = input_size
+            new_h = max(1, int(new_w * im_ratio))
+        det_scale = float(new_h) / max(1.0, float(h))
+
+        resized = cv2.resize(img_bgr, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        canvas = np.zeros((input_size, input_size, 3), dtype=np.uint8)
+        canvas[:new_h, :new_w, :] = resized
+
+        blob = canvas[:, :, ::-1].astype(np.float32)
+        blob = (blob - 127.5) / 128.0
+        blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...].copy()
+
+        sess = self.models.get_session("retinaface", allow_trt=True, input_tag="s640")
+        outputs = sess.run(list(_RF_SCORES + _RF_BBOXES + _RF_KPSS), {"input.1": blob})
+
+        scores_all, bboxes_all, kpss_all = [], [], []
+        for idx, stride in enumerate(_RF_STRIDES):
+            scores = outputs[idx].reshape(-1)
+            bbox_preds = outputs[idx + 3] * stride
+            kps_preds = outputs[idx + 6] * stride
+            pos = np.where(scores >= score_thresh)[0]
+            if pos.size == 0:
+                continue
+
+            feat = input_size // stride
+            anchors = self._get_anchors(feat, feat, stride)[pos]
+            b = bbox_preds[pos]
+            k = kps_preds[pos]
+
+            x1 = anchors[:, 0] - b[:, 0]
+            y1 = anchors[:, 1] - b[:, 1]
+            x2 = anchors[:, 0] + b[:, 2]
+            y2 = anchors[:, 1] + b[:, 3]
+            boxes = np.stack([x1, y1, x2, y2], axis=-1) / det_scale
+
+            kps = np.zeros((len(pos), 5, 2), dtype=np.float32)
+            for p_idx in range(5):
+                kps[:, p_idx, 0] = (anchors[:, 0] + k[:, p_idx * 2]) / det_scale
+                kps[:, p_idx, 1] = (anchors[:, 1] + k[:, p_idx * 2 + 1]) / det_scale
+
+            scores_all.append(scores[pos])
+            bboxes_all.append(boxes)
+            kpss_all.append(kps)
+
+        if not scores_all:
+            return []
+
+        scores_cat = np.concatenate(scores_all)
+        bboxes_cat = np.concatenate(bboxes_all)
+        kpss_cat = np.concatenate(kpss_all)
+        keep = _nms(bboxes_cat, scores_cat, thresh=0.4)
+        return [(bboxes_cat[i], kpss_cat[i], float(scores_cat[i])) for i in keep]
+
+    # ---- Source face embedding & Multi-angle Face Atlas --------------------------
+
+    def get_source_embedding(self, image_path: str | Path) -> tuple[np.ndarray, np.ndarray, float, bool]:
+        """Return (512-d projected_embedding, 112x112 BGR thumb, yaw, from_cache)."""
+        cached = self.emb_cache.get(image_path)
+        if cached is not None:
+            return cached[0], cached[1], cached[2], True
+
+        img_bgr = cv2.imdecode(np.fromfile(str(image_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+        if img_bgr is None:
+            raise FileNotFoundError(f"Could not read source face image: {image_path}")
+
+        faces = self.detect_faces(img_bgr, score_thresh=0.4)
+        if not faces:
+            raise ValueError(f"No face detected in source image: {Path(image_path).name}")
+
+        _bbox, kps, _score = max(faces, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1]))
+        yaw = estimate_yaw_signed(kps)
+        mat_112, _ = cv2.estimateAffinePartial2D(kps.astype(np.float32), ARCFACE_DST_112, method=cv2.LMEDS)
+        crop_112 = cv2.warpAffine(img_bgr, mat_112, (112, 112), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+
+        blob = (crop_112.astype(np.float32) - 127.5) / 127.5
+        blob = np.transpose(blob, (2, 0, 1))[np.newaxis, ...].copy()
+
+        sess = self.models.get_session("arcface", allow_trt=True, input_tag="s112")
+        emb = sess.run(["683"], {"input.1": blob})[0].reshape(1, 512).astype(np.float32)
+        emb /= max(1e-6, float(np.linalg.norm(emb)))
+
+        emap = self.models.get_emap()
+        latent = np.dot(emb, emap)
+        latent /= max(1e-6, float(np.linalg.norm(latent)))
+        latent = latent.astype(np.float32).reshape(1, 512)
+
+        self.emb_cache.put(image_path, latent, crop_112, yaw=yaw)
+        return latent, crop_112, yaw, False
+
+    def build_face_atlas(self, image_paths: list[str | Path]) -> tuple[FaceAtlas, int]:
+        """Build a yaw-indexed FaceAtlas from 1..N source photos.
+
+        Returns (atlas, cache_hit_count).
+        """
+        entries: list[AtlasEntry] = []
+        hits = 0
+        for p in image_paths:
+            if not p or not Path(p).is_file():
+                continue
+            lat, thumb, yaw, from_cache = self.get_source_embedding(p)
+            if from_cache:
+                hits += 1
+            entries.append(AtlasEntry(path=str(p), yaw=yaw, latent=lat, thumb_bgr=thumb))
+        if not entries:
+            raise ValueError("No valid source face images could be loaded.")
+        return FaceAtlas(entries), hits
+
+    # ---- Sub-steps ---------------------------------------------------------------
+
+    def _run_inswapper(self, face_128_bgr: np.ndarray, latent_512: np.ndarray) -> np.ndarray:
+        sess = self.models.get_session("inswapper", allow_trt=True, input_tag="s128")
+        if _HAS_CUDA_TORCH and sess.get_providers()[0] in ("TensorrtExecutionProvider", "CUDAExecutionProvider"):
+            rgb = face_128_bgr[:, :, ::-1].astype(np.float32) * (1.0 / 255.0)
+            t_in = torch.from_numpy(np.transpose(rgb, (2, 0, 1))[np.newaxis, ...].copy()).to("cuda", dtype=torch.float16)
+            t_src = torch.from_numpy(latent_512.astype(np.float16).reshape(1, 512).copy()).to("cuda", dtype=torch.float16)
+            t_out = self._run_ort_gpu(sess, {"target": t_in, "source": t_src}, "output", (1, 3, 128, 128), np.float16, torch.float16)
+            out = (t_out[0].permute(1, 2, 0).float() * 255.0).clamp(0.0, 255.0).byte().cpu().numpy()
+            return out[:, :, ::-1]
+
+        rgb = face_128_bgr[:, :, ::-1].astype(np.float32) / 255.0
+        blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...].astype(np.float16)
+        src = latent_512.astype(np.float16).reshape(1, 512)
+        out = sess.run(["output"], {"target": blob, "source": src})[0][0]
+        out = np.transpose(out.astype(np.float32), (1, 2, 0))
+        out = np.clip(out * 255.0, 0.0, 255.0).astype(np.uint8)
+        return out[:, :, ::-1]
+
+    def _run_restorer(self, restorer_key: str, face_bgr: np.ndarray) -> np.ndarray:
+        size = 256 if restorer_key == "gpen256" else 512
+        inp = cv2.resize(face_bgr, (size, size), interpolation=cv2.INTER_LINEAR)
+        rgb = (inp[:, :, ::-1].astype(np.float32) * (1.0 / 255.0) - 0.5) * 2.0
+        blob = np.transpose(rgb, (2, 0, 1))[np.newaxis, ...].copy()
+
+        use_trt_for_restorer = (restorer_key == "gpen256")
+        tag = "trt_fp16_256" if restorer_key == "gpen256" else f"s{size}"
+        sess = self.models.get_session(restorer_key, allow_trt=use_trt_for_restorer, input_tag=tag)
+        if _HAS_CUDA_TORCH and sess.get_providers()[0] in ("TensorrtExecutionProvider", "CUDAExecutionProvider"):
+            t_in = torch.from_numpy(blob).to("cuda", dtype=torch.float32)
+            t_out = self._run_ort_gpu(sess, {"input": t_in}, "output", (1, 3, size, size), np.float32, torch.float32)
+            out = ((t_out[0].permute(1, 2, 0) + 1.0) * 127.5).clamp(0.0, 255.0).byte().cpu().numpy()
+            return out[:, :, ::-1]
+
+        out = sess.run(["output"], {"input": blob})[0][0]
+        out = np.transpose(out, (1, 2, 0))
+        out = np.clip((out + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
+        return out[:, :, ::-1]
+
+    def _run_xseg_mask(self, orig_face_bgr: np.ndarray, blur_k: int = 11) -> np.ndarray:
+        h, w = orig_face_bgr.shape[:2]
+        inp = cv2.resize(orig_face_bgr, (256, 256), interpolation=cv2.INTER_LINEAR)
+        blob = (inp.astype(np.float32) * (1.0 / 255.0))[np.newaxis, ...].copy()
+
+        sess = self.models.get_session("dfl_xseg", allow_trt=True, input_tag="trt_fp16_3")
+        if _HAS_CUDA_TORCH and sess.get_providers()[0] in ("TensorrtExecutionProvider", "CUDAExecutionProvider"):
+            t_in = torch.from_numpy(blob).to("cuda", dtype=torch.float32)
+            t_out = self._run_ort_gpu(sess, {"xseg_input:0": t_in}, "xseg_output:0", (1, 256, 256, 1), np.float32, torch.float32)
+            mask = t_out[0, :, :, 0].clamp(0.0, 1.0).cpu().numpy()
+        else:
+            mask = sess.run(["xseg_output:0"], {"xseg_input:0": blob})[0][0, :, :, 0]
+            mask = np.clip(mask, 0.0, 1.0).astype(np.float32)
+        if blur_k and blur_k >= 3:
+            k = int(blur_k) | 1
+            mask = cv2.GaussianBlur(mask, (k, k), 0)
+        if mask.shape[0] != h or mask.shape[1] != w:
+            mask = cv2.resize(mask, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(mask, 0.0, 1.0)
+
+    def _color_match_lab(self, src_bgr: np.ndarray, ref_bgr: np.ndarray, mask: np.ndarray, ema_alpha: float) -> np.ndarray:
+        """Masked, gamut-clamped Reinhard LAB color transfer with EMA smoothing.
+
+        Erodes the mask before computing 64x64 statistics so background pixels
+        never shift skin tone, and clamps a/b gains to [0.6, 1.4] to prevent
+        8-bit cyan/magenta clipping.
+        """
+        self.lab_smoother.alpha = float(np.clip(ema_alpha, 0.02, 1.0))
+        small_src = cv2.resize(src_bgr, (64, 64), interpolation=cv2.INTER_AREA)
+        small_ref = cv2.resize(ref_bgr, (64, 64), interpolation=cv2.INTER_AREA)
+        small_msk = cv2.resize(mask, (64, 64), interpolation=cv2.INTER_AREA)
+        bin_msk = (small_msk > 0.45).astype(np.uint8)
+        bin_msk = cv2.erode(bin_msk, np.ones((3, 3), np.uint8), iterations=1)
+        valid = bin_msk > 0
+        if np.count_nonzero(valid) < 24:
+            return src_bgr
+
+        s_lab_small = cv2.cvtColor(small_src, cv2.COLOR_BGR2LAB).astype(np.float32)
+        r_lab_small = cv2.cvtColor(small_ref, cv2.COLOR_BGR2LAB).astype(np.float32)
+        src_mean = s_lab_small[valid].mean(axis=0)
+        src_std = np.maximum(s_lab_small[valid].std(axis=0), 1e-3)
+        ref_mean = r_lab_small[valid].mean(axis=0)
+        ref_std = np.maximum(r_lab_small[valid].std(axis=0), 1e-3)
+
+        smooth_mean, smooth_std = self.lab_smoother.update(ref_mean, ref_std)
+        # Conservative L gain & clamped a/b gain to prevent 8-bit gamut clipping
+        scale = smooth_std / src_std
+        scale[0] = float(np.clip(scale[0], 0.72, 1.28))
+        scale[1] = float(np.clip(scale[1], 0.60, 1.40))
+        scale[2] = float(np.clip(scale[2], 0.60, 1.40))
+        # Blend L shift slightly conservatively (75%) for natural shadow preservation
+        target_mean = src_mean * 0.25 + smooth_mean * 0.75
+        target_mean[1:] = smooth_mean[1:]
+        bias = target_mean - src_mean * scale
+
+        src_lab = cv2.cvtColor(src_bgr, cv2.COLOR_BGR2LAB)
+        out_lab = np.empty_like(src_lab)
+        for c in range(3):
+            lut = np.clip(np.arange(256, dtype=np.float32) * scale[c] + bias[c], 0.0, 255.0).astype(np.uint8)
+            out_lab[:, :, c] = cv2.LUT(src_lab[:, :, c], lut)
+        return cv2.cvtColor(out_lab, cv2.COLOR_LAB2BGR)
+
+    # ---- Main per-frame entry point ----------------------------------------------
+
+    def swap_frame(
+        self,
+        frame_bgr: np.ndarray,
+        source_latent_or_atlas: np.ndarray | FaceAtlas,
+        settings: SwapSettings,
+        *,
+        dt: float = 1.0 / 30.0,
+        force_full_detect: bool = False,
+        capture_stages: bool = False,
+        in_place: bool = False,
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Swap the tracked/primary face in `frame_bgr`.
+
+        Returns (output_bgr, metadata_dict) including `timings_ms` and optional `stages`.
+        """
+        h, w = frame_bgr.shape[:2]
+        self.models.use_trt = settings.use_trt
+        self.models.execution_provider = settings.execution_provider
+        self.models.vram_budget_mb = settings.vram_budget_mb
+        self.tracker.detect_interval = settings.detect_interval
+        self.tracker.scene_cut_threshold = settings.scene_cut_threshold
+        self.kps_filter.min_cutoff = settings.smooth_min_cutoff
+        self.kps_filter.beta = settings.smooth_beta
+
+        timings = {
+            "detect": 0.0,
+            "swap": 0.0,
+            "restore": 0.0,
+            "xseg": 0.0,
+            "color": 0.0,
+            "realism": 0.0,
+            "paste": 0.0,
+        }
+        stages: dict[str, np.ndarray] = {}
+
+        # 1. Detect / Track (with 2-pass head-centered crop for wide shots + RobustLandmarkTracker!)
+        t0 = time.perf_counter()
+        is_cut = False if force_full_detect else self.tracker.check_scene_cut(frame_bgr)
+        if is_cut:
+            self.tracker.reset()
+            self.robust_tracker.reset()
+            self.lab_smoother.reset()
+
+        detect_mode = "full"
+        chosen = None
+        if force_full_detect or self.tracker.should_full_detect():
+            dets = self.detect_faces(frame_bgr, score_thresh=settings.detect_score)
+            if settings.target_lock_embedding and settings.similarity_threshold > 0.0 and dets:
+                lock_vec = np.asarray(settings.target_lock_embedding, dtype=np.float32)
+                lock_vec /= max(1e-6, float(np.linalg.norm(lock_vec)))
+                chosen = self._pick_with_target_lock(frame_bgr, dets, lock_vec, float(settings.similarity_threshold))
+            else:
+                chosen = self.tracker.pick_best_face(dets)
+            # FreeMoCap-style 2-pass head-centered crop refinement for small/wide-shot faces (<120px)
+            if chosen is not None:
+                cb = chosen[0]
+                cw, ch = float(cb[2] - cb[0]), float(cb[3] - cb[1])
+                if max(cw, ch) < 120.0:
+                    side = max(cw, ch) * 2.2
+                    cx, cy = 0.5 * (cb[0] + cb[2]), 0.5 * (cb[1] + cb[3])
+                    rx1 = max(0, int(round(cx - side * 0.5)))
+                    ry1 = max(0, int(round(cy - side * 0.5)))
+                    rx2 = min(w, int(round(cx + side * 0.5)))
+                    ry2 = min(h, int(round(cy + side * 0.5)))
+                    if (rx2 - rx1) >= 32 and (ry2 - ry1) >= 32:
+                        crop = frame_bgr[ry1:ry2, rx1:rx2]
+                        rdets = self.detect_faces(crop, score_thresh=max(0.3, settings.detect_score - 0.1))
+                        if rdets:
+                            shifted = [
+                                (d[0] + np.array([rx1, ry1, rx1, ry1], dtype=np.float32),
+                                 d[1] + np.array([rx1, ry1], dtype=np.float32),
+                                 d[2])
+                                for d in rdets
+                            ]
+                            refined = max(shifted, key=lambda d: (d[0][2] - d[0][0]) * (d[0][3] - d[0][1]) * d[2])
+                            chosen = refined
+                            detect_mode = "full+crop"
+                self.tracker.update(chosen[0], chosen[1], full_detect=True)
+        elif settings.roi_tracking:
+            roi = self.tracker.get_roi(h, w, pad_ratio=0.7)
+            if roi is not None:
+                rx1, ry1, rx2, ry2 = roi
+                crop = frame_bgr[ry1:ry2, rx1:rx2]
+                dets = self.detect_faces(crop, score_thresh=max(0.3, settings.detect_score - 0.1))
+                if dets:
+                    shifted = [
+                        (d[0] + np.array([rx1, ry1, rx1, ry1], dtype=np.float32),
+                         d[1] + np.array([rx1, ry1], dtype=np.float32),
+                         d[2])
+                        for d in dets
+                    ]
+                    chosen = self.tracker.pick_best_face(shifted)
+                    if chosen is not None:
+                        self.tracker.update(chosen[0], chosen[1], full_detect=False)
+                        detect_mode = "roi"
+
+        # Apply PointGate + Velocity-Decay Gap Fill (prevents 1-frame unswapped flashes & wrong-face jumps)
+        if force_full_detect:
+            if chosen is None:
+                return frame_bgr, {
+                    "found": False,
+                    "detect_mode": detect_mode,
+                    "restorer": "none",
+                    "face_px": 0.0,
+                    "yaw_factor": 1.0,
+                    "timings_ms": timings,
+                    "stages": stages,
+                }
+            bbox, raw_kps, _score = chosen
+            kps = self.kps_filter(raw_kps, dt=dt) if settings.smooth_landmarks else raw_kps
+            is_gap_filled = False
+        else:
+            raw_bbox = chosen[0] if chosen is not None else None
+            raw_kps = chosen[1] if chosen is not None else None
+            tracked = self.robust_tracker.update(
+                raw_bbox, raw_kps, dt=dt, smooth=settings.smooth_landmarks, scene_cut=is_cut
+            )
+            if tracked is None:
+                timings["detect"] = (time.perf_counter() - t0) * 1000.0
+                return frame_bgr, {
+                    "found": False,
+                    "detect_mode": "lost",
+                    "restorer": "none",
+                    "face_px": 0.0,
+                    "yaw_factor": 1.0,
+                    "timings_ms": timings,
+                    "stages": stages,
+                }
+            bbox, kps, is_gap_filled = tracked
+            if is_gap_filled:
+                self.tracker.last_bbox = bbox.copy()
+                self.tracker.last_kps = kps.copy()
+                detect_mode = "gap_fill"
+
+        timings["detect"] = (time.perf_counter() - t0) * 1000.0
+        face_px = float(max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
+        target_yaw = estimate_yaw_signed(kps)
+
+        # Query Face Atlas by yaw angle (or direct numpy vector)
+        if isinstance(source_latent_or_atlas, FaceAtlas):
+            latent_512 = source_latent_or_atlas.query(target_yaw)
+        else:
+            latent_512 = source_latent_or_atlas
+
+        # 2. Align & Swap at 128x128
+        t0 = time.perf_counter()
+        mat_128 = _estimate_affine_matrix(kps, 128)
+        orig_128 = cv2.warpAffine(frame_bgr, mat_128, (128, 128), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        swapped_128 = self._run_inswapper(orig_128, latent_512)
+        timings["swap"] = (time.perf_counter() - t0) * 1000.0
+
+        # 3. Perceptual Quality Budget + Adaptive Restorer selection
+        restorer_key = self.models.choose_restorer(
+            settings.restorer_mode,
+            face_px,
+            mid_px=settings.adaptive_mid_px,
+            high_px=settings.adaptive_high_px,
+        )
+        canvas_size = 512 if restorer_key in ("gfpgan512", "gpen512") else 256
+        mat_work = _estimate_affine_matrix(kps, canvas_size)
+        orig_work = cv2.warpAffine(frame_bgr, mat_work, (canvas_size, canvas_size), flags=cv2.INTER_LINEAR, borderValue=(0, 0, 0))
+        swapped_work = cv2.resize(swapped_128, (canvas_size, canvas_size), interpolation=cv2.INTER_CUBIC)
+
+        if settings.perceptual_budget and settings.restorer_mode == "adaptive" and restorer_key is not None:
+            if perceptual_should_skip_restorer(face_px, compute_sharpness(orig_work)):
+                restorer_key = None
+
+        if capture_stages:
+            stages["detect"] = orig_work.copy()
+            stages["swap"] = swapped_work.copy()
+
+        # 4. Restore with smooth size-based ramp (prevents mid-shot texture pop!)
+        if restorer_key is not None and settings.restorer_blend > 0.0:
+            t0 = time.perf_counter()
+            if settings.restorer_mode == "adaptive":
+                ramp = float(np.clip((face_px - 90.0) / 60.0, 0.0, 1.0))
+                alpha_r = float(np.clip(settings.restorer_blend, 0.0, 1.0)) * ramp
+            else:
+                alpha_r = float(np.clip(settings.restorer_blend, 0.0, 1.0))
+            if alpha_r > 0.02:
+                restored = self._run_restorer(restorer_key, swapped_work)
+                swapped_work = cv2.addWeighted(restored, alpha_r, swapped_work, 1.0 - alpha_r, 0.0)
+            timings["restore"] = (time.perf_counter() - t0) * 1000.0
+        if capture_stages:
+            stages["restore"] = swapped_work.copy()
+
+        # 5. VisoMaster 4-Side Border Mask (+ XSeg + Differencing + Inner-Mouth/Teeth preservation)
+        mask = self._get_border_mask(
+            canvas_size,
+            settings.mask_top,
+            settings.mask_bottom,
+            settings.mask_left,
+            settings.mask_right,
+            settings.mask_blur,
+        ).copy()
+        if settings.use_xseg_mask:
+            t0 = time.perf_counter()
+            xseg = self._run_xseg_mask(orig_work, blur_k=settings.xseg_blur)
+            mask = mask * xseg
+            timings["xseg"] = (time.perf_counter() - t0) * 1000.0
+        if settings.diff_threshold > 0.0:
+            # Keep original pixels where difference exceeds threshold (glasses/bangs/hands)
+            diff = np.mean(np.abs(swapped_work.astype(np.float32) - orig_work.astype(np.float32)), axis=2) / 255.0
+            diff_mask = np.clip(diff / max(0.01, float(settings.diff_threshold)), 0.0, 1.0)
+            diff_mask = cv2.GaussianBlur(diff_mask, (7, 7), 0)
+            mask = mask * diff_mask
+        if settings.restore_mouth > 0.0:
+            kps_aligned = (mat_work[:, :2] @ kps.T).T + mat_work[:, 2]
+            mouth_m = _create_mouth_restore_mask(canvas_size, kps_aligned)
+            mask = mask * (1.0 - mouth_m * float(np.clip(settings.restore_mouth, 0.0, 1.0)))
+        if capture_stages:
+            stages["xseg"] = cv2.cvtColor((mask * 255.0).astype(np.uint8), cv2.COLOR_GRAY2BGR)
+
+        # 6. EMA LAB Color Match
+        if settings.color_match_lab:
+            t0 = time.perf_counter()
+            swapped_work = self._color_match_lab(swapped_work, orig_work, mask, settings.color_match_ema)
+            timings["color"] = (time.perf_counter() - t0) * 1000.0
+        if capture_stages:
+            stages["color"] = swapped_work.copy()
+
+        # 7. Zero-AI Realism Pass (fast low-freq relight + eye catchlights + tiled grain + blur match)
+        self._frame_counter += 1
+        if settings.realism_pass:
+            t0 = time.perf_counter()
+            swapped_work = apply_realism_pass(
+                swapped_work,
+                orig_work,
+                mask,
+                relight_strength=settings.relight_strength,
+                grain_strength=settings.grain_strength,
+                match_sharpness=settings.match_sharpness,
+                eye_catchlight=True,
+                frame_idx=self._frame_counter,
+            )
+            timings["realism"] = (time.perf_counter() - t0) * 1000.0
+        if capture_stages:
+            stages["realism"] = swapped_work.copy()
+
+        # 8. Asymmetric far-side yaw feather + angle-aware blend + FAST ROI-ONLY paste back
+        t0 = time.perf_counter()
+        yaw_factor = _compute_yaw_factor(kps) if settings.angle_aware_blend else 1.0
+        strength = float(np.clip(settings.swap_strength * yaw_factor, 0.0, 1.0))
+        mask_2d = (mask * strength).astype(np.float32)
+        if abs(target_yaw) > 0.35:
+            # Feather the far cheek slightly wider on strong profiles
+            xs = np.linspace(0.0, 1.0, canvas_size, dtype=np.float32)
+            taper = np.clip(xs / 0.28, 0.0, 1.0) if target_yaw > 0 else np.clip((1.0 - xs) / 0.28, 0.0, 1.0)
+            mask_2d *= taper[np.newaxis, :]
+
+        inv_mat = cv2.invertAffineTransform(mat_work)
+        corners = np.array(
+            [[0.0, 0.0], [canvas_size, 0.0], [canvas_size, canvas_size], [0.0, canvas_size]],
+            dtype=np.float32,
+        )
+        pts = (inv_mat[:, :2] @ corners.T).T + inv_mat[:, 2]
+        x1 = max(0, int(np.floor(pts[:, 0].min())) - 2)
+        y1 = max(0, int(np.floor(pts[:, 1].min())) - 2)
+        x2 = min(w, int(np.ceil(pts[:, 0].max())) + 2)
+        y2 = min(h, int(np.ceil(pts[:, 1].max())) + 2)
+
+        if x2 <= x1 or y2 <= y1:
+            return frame_bgr, {
+                "found": False,
+                "detect_mode": detect_mode,
+                "restorer": restorer_key or "none",
+                "face_px": round(face_px, 1),
+                "yaw_factor": round(yaw_factor, 2),
+                "timings_ms": timings,
+                "stages": stages,
+            }
+
+        rw, rh = x2 - x1, y2 - y1
+        inv_roi = inv_mat.copy()
+        inv_roi[0, 2] -= x1
+        inv_roi[1, 2] -= y1
+
+        warped_face = cv2.warpAffine(swapped_work, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+        warped_mask = cv2.warpAffine(mask_2d, inv_roi, (rw, rh), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT)
+        warped_mask = np.clip(warped_mask, 0.0, 1.0)[..., np.newaxis]
+
+        out = frame_bgr if in_place else frame_bgr.copy()
+        roi = out[y1:y2, x1:x2].astype(np.float32)
+        blended = roi * (1.0 - warped_mask) + warped_face.astype(np.float32) * warped_mask
+        out[y1:y2, x1:x2] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
+        timings["paste"] = (time.perf_counter() - t0) * 1000.0
+        if capture_stages:
+            stages["final"] = out
+
+        return out, {
+            "found": True,
+            "detect_mode": detect_mode,
+            "restorer": restorer_key or "none",
+            "face_px": round(face_px, 1),
+            "yaw_factor": round(yaw_factor, 2),
+            "target_yaw": round(target_yaw, 2),
+            "backends": self.models.backend_report(),
+            "timings_ms": timings,
+            "stages": stages,
+        }
