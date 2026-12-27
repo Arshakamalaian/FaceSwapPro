@@ -1,6 +1,6 @@
 """One-off probe of PyNvVideoCodec 2.1.0 on this PC before wiring Phase 2 I/O.
 
-    F:\\Rope\\venv\\Scripts\\python.exe tools\\probe_gpu_io.py path\\to\\video.mp4
+    python tools\\probe_gpu_io.py path\\to\\video.mp4
 
 Writes only to cache/probe/. Tests:
   - mandatory import-torch-first DLL order via core.nvc_compat

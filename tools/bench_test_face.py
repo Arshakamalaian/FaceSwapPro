@@ -1,10 +1,11 @@
-"""Reproducible real-world 4K benchmark using D:\\test-face (always the canonical test clip).
+"""Reproducible real-world 4K benchmark (Phase 1 FFmpeg pipe path).
 
-    F:\\Rope\\venv\\Scripts\\python.exe tools\\bench_test_face.py
+    python tools\\bench_test_face.py --face path\\to\\face.jpg --video path\\to\\video.mp4
 """
 
 from __future__ import annotations
 
+import argparse
 import multiprocessing as mp
 import shutil
 import subprocess
@@ -25,18 +26,16 @@ from core.model_manager import get_vram_usage_mb  # noqa: E402
 from core.video_exporter import find_ffmpeg  # noqa: E402
 from core.worker_process import _HwFrameReader, export_worker_main  # noqa: E402
 
-TEST_FACE = r"D:\test-face\test-pic.jpg"
-TEST_VIDEO = r"D:\test-face\test-video.mp4"
 OUT_MP4 = str(ROOT / "output" / "test_phase1_swapped.mp4")
 
 
-def run_per_stage() -> None:
-    print("=== 1. Per-Stage Timing (4K 2160x3840, D:\\test-face, CUDA synced) ===")
+def run_per_stage(test_face: str, test_video: str) -> None:
+    print("=== 1. Per-Stage Timing (CUDA synced) ===")
     eng = FaceSwapperEngine(use_trt=True, execution_provider="auto")
-    atlas, hits = eng.build_face_atlas([TEST_FACE])
+    atlas, hits = eng.build_face_atlas([test_face])
     print(f"Atlas loaded: {atlas.summary()} (cache_hits={hits})")
     swap_cfg = SwapSettings()
-    r = _HwFrameReader(TEST_VIDEO, 0, 20, 2160, 3840, 25.0, codec_hint="h264", color_vf=[])
+    r = _HwFrameReader(test_video, 0, 20, 2160, 3840, 25.0, codec_hint="h264", color_vf=[])
     print(f"HW reader active={r.active} label={r.decoder_label}")
     buf = np.empty((3840, 2160, 3), np.uint8)
     sums: dict[str, float] = {}
@@ -71,8 +70,8 @@ def run_per_stage() -> None:
     del eng
 
 
-def run_full_export(out_path: str = OUT_MP4) -> None:
-    print(f"\n=== 2. Full End-to-End 4K Export -> {out_path} ===")
+def run_full_export(test_face: str, test_video: str, out_path: str = OUT_MP4) -> None:
+    print(f"\n=== 2. Full End-to-End Export -> {out_path} ===")
     Path(out_path).unlink(missing_ok=True)
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
@@ -84,7 +83,7 @@ def run_full_export(out_path: str = OUT_MP4) -> None:
     t0 = time.perf_counter()
     p = ctx.Process(
         target=export_worker_main,
-        args=("bench_test_face", [TEST_FACE], TEST_VIDEO, out_path, asdict(swap_cfg), asdict(exp_cfg), q, cancel, pause),
+        args=("bench_test_face", [test_face], test_video, out_path, asdict(swap_cfg), asdict(exp_cfg), q, cancel, pause),
     )
     p.start()
     peak_vram = 0
@@ -122,6 +121,10 @@ def run_full_export(out_path: str = OUT_MP4) -> None:
 
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser(description="Benchmark Phase 1 FFmpeg pipe export pipeline.")
+    ap.add_argument("--face", required=True, help="Path to source face image")
+    ap.add_argument("--video", required=True, help="Path to target video file")
+    args = ap.parse_args()
     shutil.rmtree(ROOT / "cache" / "probe", ignore_errors=True)
-    run_per_stage()
-    run_full_export()
+    run_per_stage(args.face, args.video)
+    run_full_export(args.face, args.video)

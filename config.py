@@ -54,7 +54,7 @@ class SwapSettings:
     grain_strength: float = 0.45          # Real camera grain re-injection (0..1.5)
     match_sharpness: bool = True          # Match swapped face softness to target motion blur
 
-    # Masking & Blending (visually tuned on 4K D:\test-face: zero bangs smudge, zero jaw scar)
+    # Masking & Blending (visually tuned on 4K talking/dancing footage: zero bangs smudge, zero jaw scar)
     mask_top: float = 0.26                # Top border margin (0.0 .. 0.40; hides source bangs bleed)
     mask_bottom: float = 0.13             # Bottom border margin (0.0 .. 0.40; blends natural chin/beard)
     mask_left: float = 0.08               # Left border margin (0.0 .. 0.40)

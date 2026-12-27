@@ -1,143 +1,121 @@
 # FaceSwapPro
 
-A modular, Premiere-style desktop video face-swapping editor built in Python + PySide6, optimized for **6 GB laptop GPUs** (tested on RTX 3060 Laptop GPU, 16 GB RAM, Windows 11) with TensorRT FP16 acceleration, ONNXRuntime `IOBinding`, and HandBrake-inspired NVENC export.
+A modular, Premiere Pro–inspired desktop video face-swapping editor built with **Python + PySide6**, engineered for **6 GB laptop GPUs** using **TensorRT FP16**, **NV12-native Zero-Pipe GPU video I/O (`PyNvVideoCodec`)**, and overlapped `dfl_xseg` masking.
 
-> **Privacy note:** Model weights (`models/`), TensorRT/embedding caches (`cache/`), rendered videos (`output/`), session logs (`logs/`), and local user settings (`config.json`, which stores local media paths and cached face embeddings) are excluded via `.gitignore`.
+**Real 4K benchmark (`2160×3840 @ 25 fps`, 409 frames):** **33.9 FPS** peak steady-state (**faster than realtime 4K**) in **2,372 MB VRAM** on an **RTX 3060 Laptop GPU (6 GB)**.
 
----
+![FaceSwapPro Interface](assets/screenshot.png)
 
-## Architecture & Key Design Rules
-
-- **Strict separation:** `core/` is **100% free of PySide6/Qt imports** and can run headless in workers or benchmarks.
-- **Read-only Python runtime:** Launches via `run.bat` reusing an existing Python 3.12 environment (`F:\Rope\venv\Scripts\python.exe`) without modifying it.
-- **Cache/temp isolation:** `run.bat` pins `TEMP`, `TMP`, `CUDA_CACHE_PATH`, and `TORCH_HOME` inside `cache/` so `C:\` is never bloated.
-- **VRAM budget:** Peak VRAM stays around **1.8–1.9 GB** on a 6 GB GPU (well under the 4.5 GB safety ceiling).
+> **Responsible Use Notice:** This software is provided strictly for legitimate creative, educational, VFX, and research workflows. Always obtain explicit consent from anyone whose likeness you process, clearly disclose synthetic media where appropriate, and comply with all applicable local laws and platform policies.
 
 ---
 
-## Core Features
+## Real Measured Benchmarks (4K Vertical `2160×3840 @ 25 fps`)
 
-### Inference & Acceleration
-- **Keyed TensorRT FP16 Cache + Cross-Process Lock (`core/model_manager.py`)**:
-  - Cache dirs are keyed by `(model, input_size, batch)` so shape mismatches never happen.
-  - Windows `msvcrt` file lock (`trt_cache_lock`) prevents concurrent UI/worker engine build corruption.
-  - `trt_cuda_graph_enable=True` enabled selectively on static-shape models (`inswapper_128`, `gpen256`, `dfl_xseg`).
-  - Selectable `execution_provider` (`auto | tensorrt | cuda | cpu`) with automatic `TRT → CUDA → CPU` fallback and live `backend_report()`.
-  - LRU VRAM eviction for idle optional models.
-- **ORT `IOBinding` GPU Path (`core/face_swapper.py`)**:
-  - Binds `inswapper_128`, `gpen256`, and `dfl_xseg` inputs/outputs directly to `torch.Tensor.data_ptr()` on CUDA to cut PCIe roundtrips.
-  - Adaptive restorer stays on TRT FP16 `gpen256` with a smooth `90 → 150 px` linear blend ramp (no silent mid-shot switch to slow CUDA-FP32 `gfpgan512`).
-- **2-Pass Head-Centered Crop (`core/face_swapper.py`)**: Automatically refines faces `< 120 px` with a `2.2×` zoomed crop on full-detection frames.
+Hardware: **Intel Core i7-12700H** + **NVIDIA RTX 3060 Laptop GPU (6,144 MiB VRAM)** + **16 GB RAM** (Windows 11).
+Active backends: `rf:TRT | swap:TRT | rest:TRT | xseg:TRT` (all TensorRT FP16).
 
-### Tracking, Smoothing & Realism
-- **Temporal Tracking + Scene-Cut Reset (`core/tracker.py`)**: Runs full-frame detection every `N` frames (default `5`) or on scene cuts; intermediate frames use fast ROI crops + IoU matching with a `max_gap_frames` guard against jumping to background faces.
-- **PointGate + Velocity-Decay Gap Fill (`core/smoothing.py`)**:
-  - `RobustLandmarkTracker` wraps `OneEuroFilter` to reject impossible 1-frame teleportation jumps and extrapolate missed detections for up to 4 frames with decaying velocity (`0.70×`).
-  - `EMAStatsSmoother` stabilizes LAB color-match statistics across frames.
-- **Multi-Photo `FaceAtlas` & Embedding Cache (`core/face_atlas.py`, `core/embedding_cache.py`)**:
-  - Caches extracted ArcFace vectors by SHA-256 hash in `cache/embeddings/`.
-  - Supports multiple source photos indexed by yaw with SLERP interpolation.
-- **VisoMaster-Style Masking & Controls (`core/face_swapper.py`, `config.py`)**:
-  - 4-side adjustable border mask (`mask_top/bottom/left/right`, `mask_blur`) with a strict zeroed outer ring to prevent `BORDER_REPLICATE` streaking.
-  - Differencing mask (`diff_threshold`), inner-mouth/teeth preservation (`restore_mouth`), and Multi-Face Target Lock (`target_lock_embedding` + `similarity_threshold`).
-  - Eroded-mask, gamut-clamped `64×64` LUT LAB color matching + asymmetric far-side yaw feather.
-- **Fast Realism Pass (`core/realism.py`)**:
-  - Pre-baked 16-frame tileable noise bank matched to target grain (64×64 MAD computed every 5th frame with EMA smoothing).
-  - 32×32 downscale-upscale low-frequency ratio relighting.
-  - Corneal eye catchlight screen-blend and sharpness/motion-blur matching.
+| Metric | Phase 1 (FFmpeg Pipe + QSV) | **Phase 2 (Zero-Pipe NV12 GPU)** | Improvement |
+| --- | ---: | ---: | ---: |
+| `swap_frame` (CUDA-synced) | `49.11 ms` (`20.36 FPS`) | **`28.42 ms` (`35.19 FPS`)** | **+73% faster** |
+| Full 4K export steady FPS | `16.8 – 17.9 FPS` | **`31.9 – 33.9 FPS`** | **~1.9× faster** |
+| Worker time (409 4K frames / 16.36s video) | `31.87 s` | **`17.49 s`** (`P5 / CQ 18`) | **Almost 2× faster** |
+| Peak VRAM | `3,641 MB` | **`2,372 MB`** | **`-1,269 MB` VRAM** |
+| Output color metadata | `bt709/unknown/unknown` | **`yuv420p(tv, bt709, progressive)`** | Exact BT.709 |
 
-### Export Pipeline (HandBrake-Inspired)
-- **NVENC Capability Probe & Color Lock (`core/video_exporter.py`)**:
-  - Probes `h264_nvenc` and `hevc_nvenc` once at startup (256×256 null encode) and disables unavailable hardware encoders in the UI.
-  - Constant-quality NVENC formula: `-b:v 0 -rc vbr -cq Q` with `init_qpI = max(0, Q-2)`, `init_qpP = Q`, `init_qpB = min(51, Q+2)`.
-  - Explicit BT.709 color tags (`scale=out_color_matrix=bt709:out_range=tv`, `-colorspace bt709`, `-color_primaries bt709`, `-color_trc bt709`, `-color_range tv`).
-  - MP4 mux flags: `-video_track_timescale 90000 -forced-idr 1 -movflags +faststart+disable_chpl+write_colr+negative_cts_offsets`.
-  - Bounded async writer thread + daemon `stderr` drain thread (`deque(maxlen=40)`) to prevent Windows pipe deadlocks.
-  - Lossless `-c:a copy` audio muxing (with automatic `aac 192k` fallback).
-- **Isolated Resumable Worker (`core/worker_process.py`)**:
-  - Runs exports in a separate `spawn` OS process with async decoder prefetch (`maxsize=12`).
-  - **300-frame resumable chunks** with a **12-frame non-encoded pre-roll warm-up** to eliminate chunk-boundary pops.
-  - Rational `Fraction` FPS support (e.g., `30000/1001`), real `Pause/Resume` via `pause_event`, and dual-FPS `ExportRateTracker` (`fps_cur` / `fps_avg` + smooth ETA).
-  - Explicit `engine.models.unload_all()` in `finally:` and full traceback logging to `logs/session_latest.log` (`core/session_logger.py`).
-
-### Premiere-Style PySide6 UI (`ui/`)
-- **44px Top Header Bar (`ui/main_window.py`)**: `FaceSwapPro`, Preset selector, live `VRAM` pill, live `Backend` pill (`rf:TRT | swap:TRT | rest:TRT | xseg:TRT`), `Free VRAM`, `?` shortcuts popup, and prominent `Export Video…` button.
-- **Interactive Program Monitor (`ui/main_window.py`)**:
-  - **`Live Face Swap: ON/OFF`** toggle (shortcut `F`) powered by a latest-frame-only / drop-stale-frames background thread for continuous scrubbing and `Space` playback with debounced slider updates.
-  - **`Detect Faces`** clickable bounding-box overlay (`#1 • px • score`) plus clickable face-thumbnail strip below the monitor for 1-click Multi-Face Target Lock.
-  - **Split Before/After** view and **`PipelineStripWidget`** (`ui/pipeline_strip.py`) showing per-stage ms chips (click any chip to inspect that stage's image).
-- **Confidence Timeline & Contact Sheet (`ui/timeline_widget.py`, `ui/contact_sheet_dialog.py`, `core/scene_scan.py`)**:
-  - Custom `QPainter` timeline with ruler, `HH:MM:SS:FF`, shaded `In → Out` work area, and green/yellow/red Confidence Heatmap.
-  - 3×2 Contact Sheet of 6 representative keyframes (`Closest`, `Widest`, `Darkest`, `Brightest`, `Profile`, `Sharpest`) with live tweak controls.
-- **3-Tab Inspector**: `Basic`, `Mask & Realism`, `Advanced`.
-- **Export Dialog & Queue (`ui/export_dialog.py`, `ui/queue_widget.py`)**:
-  - 1-click profiles (`Turbo Draft`, `Fast & Clean`, `Final Quality`), `AI Provider` dropdown, `In → Out` range, chunked resumable toggle, `Pause/Resume`, `Cancel`, `Open Folder`, `Play`, and `Open Log`.
+### Per-Stage Breakdown (4K `2160×3840`, CUDA-synced)
+| Stage | Phase 1 (CPU Post) | Phase 2 (NV12-GPU) | Speedup |
+| --- | ---: | ---: | ---: |
+| `detect` (`retinaface`) | `9.98 ms` | **`3.47 ms`** | 2.9× |
+| `swap` (`inswapper_128`) | `12.13 ms` | **`11.11 ms`** | 1.1× |
+| `restore` (`gpen256`) | `8.05 ms` | **`5.86 ms`** | 1.4× |
+| `xseg` (overlapped behind `swap+restore`) | `5.71 ms` | **`0.56 ms`** | **10.2×** |
+| `stabilize` (`DIS` → GPU deflicker) | `4.19 ms` | **`0.22 ms`** | **19.0×** |
+| `realism` (GPU) | `3.02 ms` | **`0.95 ms`** | 3.2× |
+| `color` (GPU LAB) | `1.69 ms` | `2.30 ms` | Zero CPU stall |
+| `paste` (NV12-only-ROI) | `1.47 ms` | **`1.09 ms`** | 1.3× |
 
 ---
 
-## Real Measured Benchmarks
+## Key Features
 
-Hardware: **RTX 3060 Laptop GPU (6,144 MiB VRAM)**, all 4 models confirmed on `TensorrtExecutionProvider`.
+### Zero-Pipe GPU Video Engine (`core/`)
+- **100% Qt-free `core/`:** Clean separation between headless GPU engine and PySide6 UI.
+- **Zero-Pipe `PyNvVideoCodec 2.1` I/O (`core/zero_pipe_io.py`, `core/nvc_compat.py`):**
+  - Decodes directly into CUDA NV12 tensors via DLPack (`decoder_cache_size=1`, saving **>3 GB VRAM** on 4K vs default cache size 4).
+  - Automatic GPU rotation (`rotate_nv12_gpu`) for vertical phone clips with rotation metadata.
+  - Encodes directly from GPU NV12 to NVENC H.264/HEVC with exact rational FPS and full BT.709 TV color metadata.
+  - Safe Windows DLL import gateway (`core/nvc_compat.py` guarantees `torch` loads before `PyNvVideoCodec`).
+  - Automatic fallback to FFmpeg (`_HwFrameReader` with QSV `hwdownload,format=nv12` / NVDEC / CPU + `BufferedVideoWriter`) for 10-bit 4:2:2, ProRes, or CPU-only modes.
+- **NV12-Only-ROI Pipeline (`core/gpu_ops.py`, `core/gpu_session.py`):**
+  - Keeps ~95% of 4K pixels untouched in NV12; converts only the face ROI (`NV12 → RGB → NV12`) with strict BT.709 TV clamps (`Y: 16..235`, `UV: 16..240`).
+  - Fixed-address `StaticGpuSession` / `StaticMultiOutGpuSession` IOBinding buffers.
+  - Dedicated executor thread overlaps `(inswapper → gpen256) ∥ dfl_xseg` to hide XSeg inference latency.
+- **Visual Quality & Anti-Jitter (`core/face_swapper.py`, `core/temporal_stabilizer.py`, `core/realism.py`):**
+  - Visually tuned natural defaults (`NAT-A`): `restorer_blend=0.45`, `mask_top=0.26` (prevents source-bangs forehead smudge), `mask_bottom=0.13`, `mask_erode=4`, `mask_blur_px=15` (seamless jaw/ear feather), `relight=0.35`, `grain=0.45`.
+  - Morphological interior hole-fill on `dfl_xseg` masks (patches nose-bridge cutouts).
+  - Automatic **closed-eye / blink guard** suppresses `GPEN-BFR-256`'s open-eye hallucination and specular eye catchlight on closed eyelids.
+  - Zero-VRAM temporal anti-jitter: XSeg mask EMA + `TemporalFaceDeflickerGPU` (plus CPU `DISOpticalFlow` fallback).
+  - Multi-photo yaw-indexed `FaceAtlas` with SLERP interpolation, 2-pass head-centered crop, `RobustLandmarkTracker` (PointGate + velocity-decay gap fill), and `Actor Lock` with per-frame `locked/borderline/none` status.
 
-| Workload | Backend | VRAM | Key Stage Timings | Throughput |
-| --- | --- | --- | --- | --- |
-| **1080p warm benchmark** | `rf:TRT \| swap:TRT \| rest:TRT \| xseg:TRT` | `1,775–1,777 MB` | `detect 13.44 ms`, `inswapper 15.54 ms`, `gpen256 7.44 ms`, `dfl_xseg 4.30 ms`, `LAB 6.84 ms`, `realism 2.62 ms` | **18.5 FPS** (full-det) / **23.0 FPS** (`detect_every=5`) |
-| **4K vertical real footage** (`2160×3840 @ 25 fps`) | `rf:TRT \| swap:TRT \| rest:TRT \| xseg:TRT` | `1,895 MB` | CPU `cv2.VideoCapture` decode `82.2 ms`, `swap_frame` `134.1 ms` (measured before `in_place=True`) | **4.62 FPS** (incl. decode) / **7.46 FPS** (swap-only) |
+### Premiere-Style Desktop UI (`ui/`)
+- **Active Panel Focus Borders (`#2D8CFF`)** around Media Bin, Program Monitor, and Timeline.
+- **Live Full-Timeline Face Swap (`F`)** with latest-frame-only drop-stale preview worker and interactive clickable face-detection boxes & thumbnail chips.
+- **Upgraded Timeline (`ui/timeline_widget.py`):** SMPTE/Frames blue timecode, render/confidence bar above clip (`#34C759` / `#FFCC00` / `#FF453A`), draggable `In → Out` work area with snapping, markers (`M`), horizontal zoom/pan scrollbar, and zero-wasted-repaint hover throttling.
+- **Premiere-Style Preferences (`Ctrl+,`, `ui/preferences_dialog.py`):** Media (QSV/NVDEC/NVENC hardware probes + timecode mode), Media Cache (portable janitor protecting `cache/trt/` and `models/`), Timeline behavior, and AI/Masking defaults.
+- **Export Queue (`ui/queue_widget.py`):** Isolated worker process, resumable chunks, lossless `-c:a copy` muxing, `Pause/Resume`, 8 Hz throttled progress/VRAM updates, minimized-window UI pause, and per-session logs (`logs/session_latest.log`).
 
 ---
 
-## Keyboard Shortcuts
+## Quick Start (Windows 11 + NVIDIA GPU)
 
-- `Space` — Play / Pause
-- `F` — Toggle Live Face Swap
-- `I` / `O` — Set In / Out export points
-- `←` / `→` — Step 1 frame (`Shift` for larger step)
+### 1. Clone & Install
+```bat
+git clone https://github.com/Arshakamalaian/FaceSwapPro.git
+cd FaceSwapPro
+install.bat
+```
+`install.bat` creates a portable `.venv`, installs **PyTorch (CUDA 12.8)**, and installs all dependencies from `requirements.txt`.
+
+### 2. Model Setup
+Place the required ONNX models inside the `models\` folder (model weights are **not** bundled in this repository due to size and third-party licensing):
+
+| File | Purpose |
+| --- | --- |
+| `det_10g.onnx` | RetinaFace face detector (640×640) |
+| `w600k_r50.onnx` | ArcFace face recognition embedder (112×112) |
+| `emap.npy` | ArcFace → inswapper latent projection matrix |
+| `inswapper_128.fp16.onnx` | Core 128×128 face swapper (FP16) |
+| `GPEN-BFR-256.onnx` | Fast adaptive TRT FP16 face restorer |
+| `dfl_xseg.onnx` | Occlusion mask (hair, glasses, hands) |
+| `GPEN-BFR-512.onnx` *(optional)* | High-detail 512×512 restorer |
+| `GFPGANv1.4.onnx` *(optional)* | Alternative 512×512 restorer |
+
+> Optional: add a `models/models_manifest.json` mapping filenames to SHA-256 hashes — `core/model_manager.py` automatically verifies integrity before building TensorRT engines.
+
+### 3. Launch
+Double-click `run.bat` (or set `FACESWAPPRO_PYTHON` if you want to launch with a custom Python environment).
+All temp files, TensorRT caches, preferences (`config/preferences.json`), media caches (`cache/media/`), and logs (`logs/`) are stored strictly inside the project folder.
 
 ---
 
-## Folder Layout
+## Reproducible Benchmarks & Diagnostics
+```bat
+:: Probe PyNvVideoCodec NVDEC/NVENC speed, tensor layout & rotation on your clip
+.venv\Scripts\python.exe tools\probe_gpu_io.py path\to\video.mp4
 
-```text
-FaceSwapPro/
-├── main.py                      # App entry point
-├── config.py                    # Typed dataclasses, presets & config persistence
-├── run.bat                      # Launches via read-only venv & isolates caches
-├── requirements.txt
-├── core/                        # Headless engine (0 Qt imports)
-│   ├── model_manager.py         # Lazy ORT/TRT registry, cache lock, LRU VRAM
-│   ├── face_swapper.py          # IOBinding GPU swap, masks, LAB match, paste-back
-│   ├── tracker.py               # IoU ROI tracker & scene-cut detection
-│   ├── smoothing.py             # OneEuroFilter, EMAStatsSmoother, RobustLandmarkTracker
-│   ├── realism.py               # Noise bank grain, fast relight, eye catchlight
-│   ├── face_atlas.py            # Multi-photo yaw-indexed SLERP atlas
-│   ├── embedding_cache.py       # SHA-256 disk embedding cache
-│   ├── scene_scan.py            # Confidence Heatmap & 6 representative keyframes
-│   ├── video_exporter.py        # NVENC probe, BT.709 lock, async writer
-│   ├── worker_process.py        # Spawn export worker, 300-frame chunks, pause/resume
-│   └── session_logger.py        # Per-session diagnostics log
-└── ui/                          # Dark Premiere-inspired PySide6 GUI
-    ├── main_window.py
-    ├── timeline_widget.py
-    ├── pipeline_strip.py
-    ├── contact_sheet_dialog.py
-    ├── export_dialog.py
-    ├── queue_widget.py
-    └── theme.py
+:: Benchmark Phase 1 (FFmpeg pipe) vs Phase 2 (Zero-Pipe NV12 GPU)
+.venv\Scripts\python.exe tools\bench_test_face.py --face path\to\face.jpg --video path\to\video.mp4
+.venv\Scripts\python.exe tools\bench_test_face_p2.py --face path\to\face.jpg --video path\to\video.mp4
 ```
 
----
+## Keyboard Shortcuts
+- `Space` — Play / Pause monitor
+- `F` — Toggle Live Face Swap
+- `M` — Toggle marker at playhead
+- `I` / `O` — Set Export In / Out points
+- `←` / `→` — Step 1 frame (`Shift` + arrows for 10 frames)
+- `Ctrl + ,` — Open Preferences
 
-## Planned Roadmap
-
-- **B=4 TensorRT Export Micro-Batching** (`_b4_fp16` profiles `min=1, opt=4, max=8`) inside `core/worker_process.py`.
-- **Optional NVDEC Decode** (`h264_cuvid` / `hevc_cuvid`) with fallback to `cv2.VideoCapture` to reduce the 4K CPU decode bottleneck.
-- **16 GB RAM-safe bounded export queues** (`decode_q=6`, `writer_q=4`).
-- **GPU-resident LAB / realism / ROI paste-back** + dual CUDA stream overlap for `gpen256` and `dfl_xseg`.
-- **Clean `detect_frame_faces(frame_bgr, score_thresh)` helper** isolated from temporal export state.
-
----
-
-## Setup & Launch
-
-1. Place the required ONNX models in `models/` (`det_10g.onnx`, `w600k_r50.onnx`, `inswapper_128.fp16.onnx`, `GPEN-BFR-256.onnx`, `GPEN-BFR-512.onnx`, `GFPGANv1.4.onnx`, `dfl_xseg.onnx`, `occluder.onnx`, and `emap.npy`).
-2. Double-click `run.bat` (or run with Python 3.12 + dependencies listed in `requirements.txt`).
+## License
+Released under the [MIT License](LICENSE).

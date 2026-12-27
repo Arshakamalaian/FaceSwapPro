@@ -1,7 +1,11 @@
-"""Reproducible Phase 2 real-world 4K benchmark on D:\\test-face."""
+"""Reproducible Phase 2 Zero-Pipe GPU 4K benchmark.
+
+    python tools\\bench_test_face_p2.py --face path\\to\\face.jpg --video path\\to\\video.mp4
+"""
 
 from __future__ import annotations
 
+import argparse
 import ast
 import multiprocessing as mp
 import py_compile
@@ -22,8 +26,6 @@ from core.video_exporter import find_ffmpeg  # noqa: E402
 from core.worker_process import export_worker_main  # noqa: E402
 from core.zero_pipe_io import ZeroPipeNvdecDecoder  # noqa: E402
 
-TEST_FACE = r"D:\test-face\test-pic.jpg"
-TEST_VIDEO = r"D:\test-face\test-video.mp4"
 OUT_MP4 = str(ROOT / "output" / "test_phase2_swapped.mp4")
 
 
@@ -48,11 +50,11 @@ def check_hygiene() -> None:
     print(f"[PASS] py_compile ({len(files)} files) + zero Qt imports in core/")
 
 
-def run_per_stage_gpu() -> None:
-    print("=== 1. Phase 2 NV12-GPU Per-Stage Timing (4K 2160x3840, D:\\test-face, synced) ===")
+def run_per_stage_gpu(test_face: str, test_video: str) -> None:
+    print("=== 1. Phase 2 NV12-GPU Per-Stage Timing (CUDA synced) ===")
     eng = FaceSwapperEngine(use_trt=True, execution_provider="auto")
-    atlas, _hits = eng.build_face_atlas([TEST_FACE])
-    zp = ZeroPipeNvdecDecoder(TEST_VIDEO)
+    atlas, _hits = eng.build_face_atlas([test_face])
+    zp = ZeroPipeNvdecDecoder(test_video)
     assert zp.active, "ZeroPipeNvdecDecoder failed to activate!"
     swap_cfg = SwapSettings()
     sums: dict[str, float] = {}
@@ -88,8 +90,8 @@ def run_per_stage_gpu() -> None:
     torch.cuda.empty_cache()
 
 
-def run_full_export() -> None:
-    print(f"\n=== 2. Phase 2 Full Zero-Pipe 4K Export (409 frames) -> {OUT_MP4} ===")
+def run_full_export(test_face: str, test_video: str) -> None:
+    print(f"\n=== 2. Phase 2 Full Zero-Pipe Export -> {OUT_MP4} ===")
     Path(OUT_MP4).unlink(missing_ok=True)
     ctx = mp.get_context("spawn")
     q = ctx.Queue()
@@ -101,7 +103,7 @@ def run_full_export() -> None:
     t0 = time.perf_counter()
     p = ctx.Process(
         target=export_worker_main,
-        args=("bench_p2", [TEST_FACE], TEST_VIDEO, OUT_MP4, asdict(swap_cfg), asdict(exp_cfg), q, cancel, pause),
+        args=("bench_p2", [test_face], test_video, OUT_MP4, asdict(swap_cfg), asdict(exp_cfg), q, cancel, pause),
     )
     p.start()
     peak_vram = 0
@@ -138,9 +140,14 @@ def run_full_export() -> None:
 
 
 if __name__ == "__main__":
-    if "--export-only" in sys.argv:
-        run_full_export()
+    ap = argparse.ArgumentParser(description="Benchmark Phase 2 Zero-Pipe NV12 GPU export pipeline.")
+    ap.add_argument("--face", required=True, help="Path to source face image")
+    ap.add_argument("--video", required=True, help="Path to target video file")
+    ap.add_argument("--export-only", action="store_true", help="Skip in-process per-stage timing")
+    args = ap.parse_args()
+    if args.export_only:
+        run_full_export(args.face, args.video)
     else:
         check_hygiene()
-        run_per_stage_gpu()
-        run_full_export()
+        run_per_stage_gpu(args.face, args.video)
+        run_full_export(args.face, args.video)
