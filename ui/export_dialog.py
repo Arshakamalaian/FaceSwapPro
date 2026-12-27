@@ -169,7 +169,8 @@ class ExportDialog(QDialog):
 
         self._ep_combo = QComboBox()
         ep_opts = [
-            ("auto", "Auto (TRT FP16 → CUDA → CPU)"),
+            ("auto", "Auto (TRT FP16 + CUDA Graph → CUDA → CPU)"),
+            ("tensorrt_nograph", "TensorRT FP16 (No CUDA Graph)"),
             ("cuda", "CUDA Only (Safe fallback)"),
             ("cpu", "CPU Only"),
         ]
@@ -232,6 +233,10 @@ class ExportDialog(QDialog):
         self._chunked = QCheckBox("Chunked resumable export (resume if canceled/interrupted)")
         self._chunked.setChecked(bool(defaults.chunked_resume))
         form.addRow("", self._chunked)
+
+        self._batch = QCheckBox("Experimental Batch Export (B=4 TRT — uses ~2× VRAM)")
+        self._batch.setChecked(bool(getattr(defaults, "batch_export", False)))
+        form.addRow("", self._batch)
 
         lay.addLayout(form)
 
@@ -307,6 +312,7 @@ class ExportDialog(QDialog):
             output_dir=folder,
             keep_audio=self._audio.isChecked(),
             chunked_resume=self._chunked.isChecked(),
+            batch_export=self._batch.isChecked(),
             start_frame=int(sf),
             end_frame=int(ef),
         )

@@ -84,6 +84,7 @@ class ExportSettings:
     keep_audio: bool = True
     chunked_resume: bool = True           # Split long exports into resumable 300-frame chunks
     chunk_frames: int = 300
+    batch_export: bool = False            # Experimental B=4 TRT micro-batching (B=1 CUDA Graph is faster on 6 GB RTX 3060)
     start_frame: int = 0
     end_frame: int = -1                   # -1 = last frame of video
 

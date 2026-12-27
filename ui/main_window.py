@@ -586,7 +586,8 @@ class MainWindow(QMainWindow):
         def _work() -> None:
             try:
                 eng = self._get_engine()
-                dets = eng.detect_faces(frame, score_thresh=self.cfg.swap.detect_score)
+                items = eng.detect_frame_faces(frame, score_thresh=self.cfg.swap.detect_score)
+                dets = [(it["bbox"], it["kps"], it["score"]) for it in items]
                 self._detect_done.emit(dets, f"Detected {len(dets)} face(s) — click a box to lock")
             except Exception as exc:
                 self._detect_done.emit([], f"Detect error: {exc}")
