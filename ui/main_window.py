@@ -428,6 +428,24 @@ class MainWindow(QMainWindow):
         self._sharp_chk = QCheckBox("Match motion blur / sharpness")
         rf.addRow("", self._sharp_chk)
         ml.addWidget(real_box)
+
+        stab_box = QGroupBox("Anti-Jitter & Temporal Stability (0 MB VRAM)")
+        stf = QFormLayout(stab_box)
+        stf.setLabelAlignment(Qt.AlignRight)
+        self._stab_chk = QCheckBox("Enable Temporal Anti-Jitter")
+        self._stab_chk.setToolTip("XSeg mask EMA + DIS Optical Flow deflicker with occlusion guard.")
+        stf.addRow("", self._stab_chk)
+        self._mask_ema_spin = QDoubleSpinBox()
+        self._mask_ema_spin.setRange(0.0, 0.85)
+        self._mask_ema_spin.setSingleStep(0.05)
+        self._mask_ema_spin.setToolTip("Smooths hair/glasses/jaw mask edges across frames.")
+        stf.addRow("Mask EMA:", self._mask_ema_spin)
+        self._flow_blend_spin = QDoubleSpinBox()
+        self._flow_blend_spin.setRange(0.0, 0.55)
+        self._flow_blend_spin.setSingleStep(0.05)
+        self._flow_blend_spin.setToolTip("Motion-compensated DIS Optical Flow deflicker (auto-zeros on blinks/lips).")
+        stf.addRow("Flow Deflicker:", self._flow_blend_spin)
+        ml.addWidget(stab_box)
         ml.addStretch()
         tab_mask_scroll.setWidget(tab_mask)
         tabs.addTab(tab_mask_scroll, "Mask & Realism")
@@ -513,10 +531,11 @@ class MainWindow(QMainWindow):
             self._restorer_blend, self._relight_spin, self._grain_spin,
             self._mask_top, self._mask_bot, self._mask_left, self._mask_right,
             self._mask_blur, self._diff_spin, self._mouth_spin, self._sim_spin,
+            self._mask_ema_spin, self._flow_blend_spin,
         ):
             w.valueChanged.connect(self._schedule_live_refresh)
         self._restorer_combo.currentIndexChanged.connect(self._schedule_live_refresh)
-        for cb in (self._lab_chk, self._xseg_chk, self._angle_chk, self._real_chk, self._sharp_chk):
+        for cb in (self._lab_chk, self._xseg_chk, self._angle_chk, self._real_chk, self._sharp_chk, self._stab_chk):
             cb.toggled.connect(self._schedule_live_refresh)
 
     def _schedule_live_refresh(self, *_args) -> None:
@@ -717,6 +736,9 @@ class MainWindow(QMainWindow):
         self._relight_spin.setValue(s.relight_strength)
         self._grain_spin.setValue(s.grain_strength)
         self._sharp_chk.setChecked(s.match_sharpness)
+        self._stab_chk.setChecked(s.temporal_stabilize)
+        self._mask_ema_spin.setValue(s.mask_temporal_ema)
+        self._flow_blend_spin.setValue(s.temporal_flow_blend)
         self._mask_top.setValue(s.mask_top)
         self._mask_bot.setValue(s.mask_bottom)
         self._mask_left.setValue(s.mask_left)
@@ -743,6 +765,9 @@ class MainWindow(QMainWindow):
         s.relight_strength = float(self._relight_spin.value())
         s.grain_strength = float(self._grain_spin.value())
         s.match_sharpness = self._sharp_chk.isChecked()
+        s.temporal_stabilize = self._stab_chk.isChecked()
+        s.mask_temporal_ema = float(self._mask_ema_spin.value())
+        s.temporal_flow_blend = float(self._flow_blend_spin.value())
         s.mask_top = float(self._mask_top.value())
         s.mask_bottom = float(self._mask_bot.value())
         s.mask_left = float(self._mask_left.value())

@@ -39,6 +39,7 @@ from core.realism import (
     perceptual_should_skip_restorer,
 )
 from core.smoothing import EMAStatsSmoother, OneEuroFilter, RobustLandmarkTracker
+from core.temporal_stabilizer import OpticalFlowStabilizer, TemporalMaskSmoother
 from core.tracker import FaceTracker
 
 
@@ -172,6 +173,8 @@ class FaceSwapperEngine:
         self.kps_filter = OneEuroFilter()
         self.robust_tracker = RobustLandmarkTracker(self.kps_filter, max_gap_frames=4, vel_decay=0.70, max_jump_ratio=0.38)
         self.lab_smoother = EMAStatsSmoother()
+        self.mask_smoother = TemporalMaskSmoother()
+        self.flow_stabilizer = OpticalFlowStabilizer()
         self._rng = np.random.default_rng(42)
 
         self._anchor_cache: dict[tuple[int, int, int], np.ndarray] = {}
@@ -220,6 +223,8 @@ class FaceSwapperEngine:
         self.tracker.reset()
         self.robust_tracker.reset()
         self.lab_smoother.reset()
+        self.mask_smoother.reset()
+        self.flow_stabilizer.reset()
 
     def _get_anchors(self, feat_h: int, feat_w: int, stride: int) -> np.ndarray:
         key = (feat_h, feat_w, stride)
@@ -539,6 +544,8 @@ class FaceSwapperEngine:
                 self.tracker.reset()
                 self.robust_tracker.reset()
                 self.lab_smoother.reset()
+                self.mask_smoother.reset()
+                self.flow_stabilizer.reset()
 
             detect_mode = "full"
             chosen = None
@@ -697,7 +704,10 @@ class FaceSwapperEngine:
                 canvas_size, settings.mask_top, settings.mask_bottom, settings.mask_left, settings.mask_right, settings.mask_blur
             ).copy()
             if settings.use_xseg_mask and k in xseg_outs:
-                mask = mask * xseg_outs[k]
+                xm = xseg_outs[k]
+                if settings.temporal_stabilize and settings.mask_temporal_ema > 0.0:
+                    xm = self.mask_smoother.update(xm, blend_prev=settings.mask_temporal_ema)
+                mask = mask * xm
             if settings.diff_threshold > 0.0:
                 diff = np.mean(np.abs(swapped_work.astype(np.float32) - orig_work.astype(np.float32)), axis=2) / 255.0
                 diff_mask = np.clip(diff / max(0.01, float(settings.diff_threshold)), 0.0, 1.0)
@@ -709,6 +719,11 @@ class FaceSwapperEngine:
 
             if settings.color_match_lab:
                 swapped_work = self._color_match_lab(swapped_work, orig_work, mask, settings.color_match_ema)
+
+            if settings.temporal_stabilize and settings.temporal_flow_blend > 0.0:
+                swapped_work = self.flow_stabilizer.stabilize(
+                    swapped_work, orig_work, mask, strength=settings.temporal_flow_blend
+                )
 
             self._frame_counter += 1
             if settings.realism_pass:
@@ -918,6 +933,8 @@ class FaceSwapperEngine:
             self.tracker.reset()
             self.robust_tracker.reset()
             self.lab_smoother.reset()
+            self.mask_smoother.reset()
+            self.flow_stabilizer.reset()
 
         detect_mode = "full"
         chosen = None
@@ -1074,6 +1091,8 @@ class FaceSwapperEngine:
         if settings.use_xseg_mask:
             t0 = time.perf_counter()
             xseg = self._run_xseg_mask(orig_work, blur_k=settings.xseg_blur)
+            if settings.temporal_stabilize and not force_full_detect and settings.mask_temporal_ema > 0.0:
+                xseg = self.mask_smoother.update(xseg, blend_prev=settings.mask_temporal_ema)
             mask = mask * xseg
             timings["xseg"] = (time.perf_counter() - t0) * 1000.0
         if settings.diff_threshold > 0.0:
@@ -1096,6 +1115,14 @@ class FaceSwapperEngine:
             timings["color"] = (time.perf_counter() - t0) * 1000.0
         if capture_stages:
             stages["color"] = swapped_work.copy()
+
+        # 6.5. Zero-VRAM Optical Flow Temporal Deflicker (DIS ULTRAFAST + motion/occlusion guard)
+        if settings.temporal_stabilize and not force_full_detect and settings.temporal_flow_blend > 0.0:
+            t0 = time.perf_counter()
+            swapped_work = self.flow_stabilizer.stabilize(
+                swapped_work, orig_work, mask, strength=settings.temporal_flow_blend
+            )
+            timings["stabilize"] = (time.perf_counter() - t0) * 1000.0
 
         # 7. Zero-AI Realism Pass (fast low-freq relight + eye catchlights + tiled grain + blur match)
         self._frame_counter += 1

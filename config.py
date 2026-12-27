@@ -33,10 +33,13 @@ class SwapSettings:
 
     # Temporal Smoothing (reduces flicker / jitter almost for free)
     smooth_landmarks: bool = True         # One-Euro filter on 5-point landmarks
-    smooth_min_cutoff: float = 1.2        # Lower = smoother when still
-    smooth_beta: float = 0.08             # Higher = faster response to quick head turns
+    smooth_min_cutoff: float = 0.85       # Lower = smoother when still (was 1.2)
+    smooth_beta: float = 0.05             # Higher = faster response to quick head turns
     color_match_lab: bool = True          # Reinhard LAB mean/std match to target skin lighting
-    color_match_ema: float = 0.25         # Smoothing factor for LAB stats (0..1; lower = steadier)
+    color_match_ema: float = 0.18         # Smoothing factor for LAB stats (0..1; lower = steadier)
+    temporal_stabilize: bool = True       # Master toggle for zero-VRAM anti-jitter tools
+    mask_temporal_ema: float = 0.35       # XSeg mask EMA blend with prev frame (0.0..0.85)
+    temporal_flow_blend: float = 0.22     # DIS Optical Flow deflicker strength (0.0..0.55)
 
     # Restoration (Adaptive stays on fast TRT FP16 GPEN-256 — never traps on CUDA FP32 GFPGAN-512!)
     restorer_mode: str = "adaptive"       # "adaptive" | "gpen256" | "gfpgan512" | "gpen512" | "none"
