@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import cv2
+import numpy as np
 
 from config import CHUNKS_CACHE_DIR, ExportSettings, SwapSettings
 from core.face_swapper import FaceSwapperEngine
@@ -134,6 +135,97 @@ def _concat_chunks_and_mux(
     return output_path
 
 
+class _NvdecFrameReader:
+    """Optional FFmpeg NVDEC (h264_cuvid / hevc_cuvid) sequential reader.
+
+    Falls back silently to `cv2.VideoCapture` if the codec is unsupported or
+    NVDEC fails to open on this machine.
+    """
+
+    def __init__(self, video_path: str, start_frame: int, num_frames: int, width: int, height: int, fps: float):
+        self._proc: subprocess.Popen | None = None
+        self._frame_bytes = width * height * 3
+        self._w = width
+        self._h = height
+        self._ok = False
+
+        ff = find_ffmpeg()
+        if not ff or self._frame_bytes <= 0:
+            return
+        start_sec = max(0.0, float(start_frame) / max(fps, 1e-3))
+        fast_seek = max(0.0, start_sec - 2.0) if start_sec > 2.0 else 0.0
+        precise_seek = max(0.0, start_sec - fast_seek)
+        for dec in ("h264_cuvid", "hevc_cuvid"):
+            cmd = [
+                ff, "-hide_banner", "-loglevel", "error",
+                "-hwaccel", "cuda", "-c:v", dec,
+            ]
+            if fast_seek > 0.0:
+                cmd += ["-ss", f"{fast_seek:.6f}"]
+            cmd += ["-i", str(video_path)]
+            if precise_seek > 0.0:
+                cmd += ["-ss", f"{precise_seek:.6f}"]
+            cmd += [
+                "-frames:v", str(max(1, num_frames)),
+                "-f", "rawvideo", "-pix_fmt", "bgr24",
+                "pipe:1",
+            ]
+            proc = None
+            try:
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=self._frame_bytes * 2)
+                raw = proc.stdout.read(self._frame_bytes) if proc.stdout else b""
+                if len(raw) == self._frame_bytes:
+                    self._proc = proc
+                    self._first = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
+                    self._ok = True
+                    log_info(f"NVDEC decode active: {dec} ({width}x{height} from frame {start_frame})")
+                    return
+                if proc.stdout:
+                    proc.stdout.close()
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                if proc is not None:
+                    try:
+                        if proc.stdout:
+                            proc.stdout.close()
+                    except Exception:
+                        pass
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=2)
+                    except Exception:
+                        pass
+
+    @property
+    def active(self) -> bool:
+        return self._ok
+
+    def read(self) -> tuple[bool, np.ndarray | None]:
+        if not self._ok or self._proc is None or self._proc.stdout is None:
+            return False, None
+        if self._first is not None:
+            f = self._first
+            self._first = None
+            return True, f
+        raw = self._proc.stdout.read(self._frame_bytes)
+        if len(raw) != self._frame_bytes:
+            return False, None
+        return True, np.frombuffer(raw, dtype=np.uint8).reshape((self._h, self._w, 3)).copy()
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdout:
+                    self._proc.stdout.close()
+                self._proc.terminate()
+                self._proc.wait(timeout=2)
+            except Exception:
+                pass
+            self._proc = None
+        self._ok = False
+
+
 def _process_segment(
     engine: FaceSwapperEngine,
     atlas,
@@ -153,10 +245,20 @@ def _process_segment(
     on_frame_done,
     pause_event: mp.Event | None = None,
     preroll_frames: int = 12,
+    video_path: str | None = None,
 ) -> tuple[bool, int, str]:
     # Non-encoded pre-roll warm-up prevents tracker / OneEuro / LAB EMA pops at chunk seams!
     roll_start = max(0, seg_start - preroll_frames) if seg_start > 0 else 0
-    cap.set(cv2.CAP_PROP_POS_FRAMES, roll_start)
+    total_read = max(1, seg_end - roll_start + 1)
+
+    nvdec: _NvdecFrameReader | None = None
+    if video_path:
+        nvdec = _NvdecFrameReader(video_path, roll_start, total_read, width, height, fps)
+        if not nvdec.active:
+            nvdec = None
+    if nvdec is None:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, roll_start)
+
     writer = BufferedVideoWriter(
         output_path=out_file,
         width=out_w,
@@ -166,32 +268,60 @@ def _process_segment(
         quality=exp_cfg.quality,
         nvenc_preset=exp_cfg.nvenc_preset,
         fps_str=fps_str,
+        queue_size=4,
     )
     enc_label = writer.encoder_label
     dt = 1.0 / fps
+    batch_sz = 4 if getattr(exp_cfg, "batch_export", False) else 1
 
-    decode_q: queue.Queue = queue.Queue(maxsize=12)
+    # Tight bounded queue for 16 GB RAM safety (especially important for 4K frames)
+    decode_q: queue.Queue = queue.Queue(maxsize=6)
     stop_decode = threading.Event()
 
     def _decoder_loop() -> None:
-        for f_idx in range(roll_start, seg_end + 1):
-            if stop_decode.is_set() or cancel_event.is_set():
-                break
-            ok, frame_bgr = cap.read()
-            if not ok:
-                break
-            while not stop_decode.is_set() and not cancel_event.is_set():
-                try:
-                    decode_q.put((f_idx, frame_bgr), timeout=0.1)
+        try:
+            for f_idx in range(roll_start, seg_end + 1):
+                if stop_decode.is_set() or cancel_event.is_set():
                     break
-                except queue.Full:
-                    continue
-        decode_q.put(None)
+                ok, frame_bgr = nvdec.read() if nvdec is not None else cap.read()
+                if not ok or frame_bgr is None:
+                    break
+                while not stop_decode.is_set() and not cancel_event.is_set():
+                    try:
+                        decode_q.put((f_idx, frame_bgr), timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            if nvdec is not None:
+                nvdec.close()
+            decode_q.put(None)
 
     dec_thread = threading.Thread(target=_decoder_loop, daemon=True)
     dec_thread.start()
 
     count = 0
+
+    def _flush_batch(pending: list[tuple[int, np.ndarray]]) -> None:
+        nonlocal count
+        if not pending:
+            return
+        frames = [p[1] for p in pending]
+        if batch_sz > 1 and len(frames) > 1:
+            outs = engine.swap_batch(frames, atlas, swap_cfg, dt=dt, in_place=True, batch_size=batch_sz)
+        else:
+            outs = [engine.swap_frame(f, atlas, swap_cfg, dt=dt, in_place=True) for f in frames]
+        for (f_idx, _orig), (swapped, meta) in zip(pending, outs):
+            if f_idx < seg_start:
+                continue
+            if out_w != width or out_h != height:
+                swapped = cv2.resize(swapped, (out_w, out_h), interpolation=cv2.INTER_AREA)
+            writer.write(swapped)
+            count += 1
+            on_frame_done(meta, enc_label)
+        pending.clear()
+
+    pending_batch: list[tuple[int, np.ndarray]] = []
     try:
         while True:
             if cancel_event.is_set():
@@ -213,18 +343,11 @@ def _process_segment(
             item = decode_q.get()
             if item is None:
                 break
-            f_idx, frame_bgr = item
+            pending_batch.append(item)
+            if len(pending_batch) >= batch_sz:
+                _flush_batch(pending_batch)
 
-            swapped, meta = engine.swap_frame(frame_bgr, atlas, swap_cfg, dt=dt, in_place=True)
-            if f_idx < seg_start:
-                # Warm-up frame: updates tracker/filters only, not written to output.
-                continue
-            if out_w != width or out_h != height:
-                swapped = cv2.resize(swapped, (out_w, out_h), interpolation=cv2.INTER_AREA)
-            writer.write(swapped)
-            count += 1
-            on_frame_done(meta, enc_label)
-
+        _flush_batch(pending_batch)
         stop_decode.set()
         dec_thread.join(timeout=2)
         writer.finalize(keep_audio=False, cancel=False)
@@ -372,6 +495,7 @@ def export_worker_main(
                     width, height, out_w, out_h, fps, fps_str,
                     swap_cfg, exp_cfg, cancel_event, _on_frame,
                     pause_event=pause_event,
+                    video_path=target_video_path,
                 )
                 if not completed:
                     emit({

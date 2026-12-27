@@ -17,8 +17,8 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QTimer, Qt, Signal
-from PySide6.QtGui import QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -99,7 +99,7 @@ class MainWindow(QMainWindow):
     _face_ready = Signal(object, str)            # (thumb_bgr, status)
     _scan_progress = Signal(int, int)
     _scan_done = Signal(object, str)             # (ScanReport | None, msg)
-    _detect_done = Signal(object, str)           # (list[(bbox,kps,score)], msg)
+    _detect_done = Signal(object, str)           # (list[dict], msg)
 
     def __init__(self):
         super().__init__()
@@ -122,6 +122,7 @@ class MainWindow(QMainWindow):
 
         # Instant face detection + clickable actor lock
         self._detected_faces: list[tuple[np.ndarray, np.ndarray, float]] = []
+        self._detected_face_items: list[dict] = []
         self._selected_face_idx: int = -1  # -1 = All/Auto
 
         # Live timeline face swap preview (latest-frame-only slot — drops stale frames)
@@ -586,16 +587,17 @@ class MainWindow(QMainWindow):
         def _work() -> None:
             try:
                 eng = self._get_engine()
-                dets = eng.detect_faces(frame, score_thresh=self.cfg.swap.detect_score)
-                self._detect_done.emit(dets, f"Detected {len(dets)} face(s) — click a box to lock")
+                items = eng.detect_frame_faces(frame, score_thresh=self.cfg.swap.detect_score)
+                self._detect_done.emit(items, f"Detected {len(items)} face(s) — click a box or chip to lock")
             except Exception as exc:
                 self._detect_done.emit([], f"Detect error: {exc}")
 
         threading.Thread(target=_work, daemon=True).start()
 
-    def _on_detect_done(self, dets: list, msg: str) -> None:
+    def _on_detect_done(self, items: list, msg: str) -> None:
         self._detect_btn.setEnabled(True)
-        self._detected_faces = dets
+        self._detected_face_items = items
+        self._detected_faces = [(it["bbox"], it["kps"], it["score"]) for it in items]
         self._preview_status.setText(msg)
         self._rebuild_face_chips()
         self._refresh_preview_display()
@@ -608,15 +610,28 @@ class MainWindow(QMainWindow):
         if not self._detected_faces:
             self._faces_row.setVisible(False)
             return
-        lbl = QLabel("Detected:")
+        lbl = QLabel("Faces in frame:")
         lbl.setStyleSheet("color:#9aa3b2; font-size:11px;")
         self._faces_row_lay.addWidget(lbl)
-        all_btn = QPushButton("All / Auto")
+        all_btn = QPushButton("Auto")
+        if self._selected_face_idx == -1:
+            all_btn.setStyleSheet("QPushButton { background:#2f4c73; color:#fff; font-weight:bold; }")
         all_btn.clicked.connect(lambda: self._select_detected_face(-1))
         self._faces_row_lay.addWidget(all_btn)
+        items = self._detected_face_items if len(self._detected_face_items) == len(self._detected_faces) else None
         for i, (bbox, _kps, _sc) in enumerate(self._detected_faces):
-            fw = int(max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
-            b = QPushButton(f"#{i + 1} • {fw}px")
+            if items is not None:
+                it = items[i]
+                label = f"Face #{it['index']} · {int(round(it['face_px']))}px"
+                thumb = it.get("thumb_bgr")
+            else:
+                fw = int(max(bbox[2] - bbox[0], bbox[3] - bbox[1]))
+                label = f"Face #{i + 1} · {fw}px"
+                thumb = None
+            b = QPushButton(label)
+            if thumb is not None and thumb.size > 0:
+                b.setIcon(QIcon(_bgr_to_pixmap(thumb, 28, 28)))
+                b.setIconSize(QSize(28, 28))
             if i == self._selected_face_idx:
                 b.setStyleSheet("QPushButton { background:#246a3b; color:#fff; font-weight:bold; }")
             b.clicked.connect(lambda _c=False, idx=i: self._select_detected_face(idx))
