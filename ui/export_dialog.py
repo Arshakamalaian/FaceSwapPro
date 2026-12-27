@@ -169,7 +169,7 @@ class ExportDialog(QDialog):
 
         self._ep_combo = QComboBox()
         ep_opts = [
-            ("auto", "Auto (TRT FP16 + CUDA Graph → CUDA → CPU)"),
+            ("auto", "Auto (TRT FP16 → CUDA → CPU)"),
             ("tensorrt_nograph", "TensorRT FP16 (No CUDA Graph)"),
             ("cuda", "CUDA Only (Safe fallback)"),
             ("cpu", "CPU Only"),

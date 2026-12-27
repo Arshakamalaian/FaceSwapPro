@@ -294,20 +294,17 @@ class ModelManager:
                 cache_key = f"{key}_{input_tag}_b{batch_size}_fp16"
                 cache_path = self.trt_cache_dir / cache_key
                 profile_shapes = self._batch_profile_shapes(key, opt_batch=batch_size, max_batch=max(8, batch_size)) if batch_size > 1 else None
-                providers.append(self._trt_provider(cache_key, cuda_graph=(batch_size == 1 and ep != "tensorrt_nograph"), profile_shapes=profile_shapes))
+                providers.append(self._trt_provider(cache_key, cuda_graph=False, profile_shapes=profile_shapes))
             if "CUDAExecutionProvider" in self._avail_providers:
                 providers.append(self._cuda_provider())
             providers.append("CPUExecutionProvider")
 
         sess = None
         if want_trt and cache_path is not None:
-            # Only enable CUDA Graphs on strictly static-shape B=1 models; dynamic-batch
-            # models (retinaface, arcface, or B>1 profiles) must NOT use CUDA Graphs.
-            try_graph = (
-                batch_size == 1
-                and ep != "tensorrt_nograph"
-                and key in ("inswapper", "gpen256", "dfl_xseg")
-            )
+            # Disable TensorRT CUDA Graphs by default: ORT's cudaGraphLaunch throws
+            # `CUDA failure 400: invalid resource handle` when used with dynamic
+            # PyTorch IOBinding buffer pointers across threads/streams.
+            try_graph = False
             profile_shapes = self._batch_profile_shapes(key, opt_batch=batch_size, max_batch=max(8, batch_size)) if batch_size > 1 else None
             for cg_flag in ([True, False] if try_graph else [False]):
                 try:
