@@ -50,7 +50,8 @@ class FaceTracker:
 
     def check_scene_cut(self, frame_bgr: np.ndarray) -> bool:
         """Fast downscaled mean-absolute-difference scene-cut detector."""
-        thumb = cv2.resize(frame_bgr, (64, 36), interpolation=cv2.INTER_AREA)
+        step = max(1, min(frame_bgr.shape[:2]) // 360)  # 4K: stride before area resize
+        thumb = cv2.resize(frame_bgr[::step, ::step], (64, 36), interpolation=cv2.INTER_AREA)
         thumb = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY).astype(np.float32)
         is_cut = False
         if self._prev_thumb is not None:
@@ -66,6 +67,10 @@ class FaceTracker:
             or self.last_kps is None
             or self.frames_since_full_detect >= self.detect_interval
         )
+
+    def force_full_detect(self) -> None:
+        """Make the next frame run full-frame detection (ROI search missed)."""
+        self.frames_since_full_detect = self.detect_interval
 
     def get_roi(self, frame_h: int, frame_w: int, pad_ratio: float = 0.65) -> tuple[int, int, int, int] | None:
         """Return a padded (x1, y1, x2, y2) crop around the last tracked face."""

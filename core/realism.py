@@ -120,7 +120,9 @@ def apply_realism_pass(
     grain_strength: float = 0.35,
     match_sharpness: bool = True,
     eye_catchlight: bool = True,
+    closed_eye_score: float = 0.0,
     frame_idx: int = 0,
+    orig_sharp: float | None = None,
     rng: np.random.Generator | None = None,
 ) -> np.ndarray:
     """Apply fast low-frequency relight, eye catchlights, tiled grain, and blur matching."""
@@ -129,12 +131,12 @@ def apply_realism_pass(
     h, w = out.shape[:2]
     m = mask_2d[..., np.newaxis] if mask_2d.ndim == 2 else mask_2d
 
-    # 1. Sharpness / Motion-Blur Matching
+    # 1. Sharpness / Motion-Blur Matching (reuse caller's orig_sharp when provided)
     if match_sharpness:
-        orig_sharp = compute_sharpness(orig_bgr)
+        o_sharp = compute_sharpness(orig_bgr) if orig_sharp is None else float(orig_sharp)
         swap_sharp = compute_sharpness(swapped_bgr)
-        if swap_sharp > orig_sharp * 1.8 and orig_sharp < 200.0:
-            ratio = float(np.clip(swap_sharp / max(orig_sharp, 15.0), 1.8, 5.5))
+        if swap_sharp > o_sharp * 1.8 and o_sharp < 200.0:
+            ratio = float(np.clip(swap_sharp / max(o_sharp, 15.0), 1.8, 5.5))
             sigma = float(np.clip((ratio - 1.4) * 0.38, 0.35, 1.8))
             k = max(3, int(round(sigma * 3.0)) | 1)
             out = cv2.GaussianBlur(out, (k, k), sigmaX=sigma, sigmaY=sigma)
@@ -152,15 +154,16 @@ def apply_realism_pass(
         gain = 1.0 + w_rel * (ratio_full - 1.0) * m
         out = out * gain
 
-    # 3. Corneal Eye Catchlight Screen-Blend (keeps eyes alive & locked to room lights)
-    if eye_catchlight:
+    # 3. Corneal Eye Catchlight Screen-Blend (suppressed when target eyes are closed!)
+    catch_scale = max(0.0, 1.0 - float(closed_eye_score) * 1.4)
+    if eye_catchlight and catch_scale > 0.05:
         key = (h, w)
         eye_mask = _EYE_MASK_CACHE.get(key)
         if eye_mask is None:
             eye_mask = _eye_catchlight_box_mask(h, w)
             _EYE_MASK_CACHE[key] = eye_mask
         t_luma_full = cv2.cvtColor(orig_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
-        catch = np.clip((t_luma_full - 224.0) / 31.0, 0.0, 1.0) * eye_mask * 0.85
+        catch = np.clip((t_luma_full - 224.0) / 31.0, 0.0, 1.0) * eye_mask * (0.85 * catch_scale)
         if catch.max() > 0.05:
             c3 = catch[..., np.newaxis]
             norm_out = np.clip(out / 255.0, 0.0, 1.0)

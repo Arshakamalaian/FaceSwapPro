@@ -33,37 +33,47 @@ class SwapSettings:
 
     # Temporal Smoothing (reduces flicker / jitter almost for free)
     smooth_landmarks: bool = True         # One-Euro filter on 5-point landmarks
-    smooth_min_cutoff: float = 1.2        # Lower = smoother when still
-    smooth_beta: float = 0.08             # Higher = faster response to quick head turns
+    smooth_min_cutoff: float = 0.85       # Lower = smoother when still (was 1.2)
+    smooth_beta: float = 0.05             # Higher = faster response to quick head turns
     color_match_lab: bool = True          # Reinhard LAB mean/std match to target skin lighting
-    color_match_ema: float = 0.25         # Smoothing factor for LAB stats (0..1; lower = steadier)
+    color_match_ema: float = 0.18         # Smoothing factor for LAB stats (0..1; lower = steadier)
+    temporal_stabilize: bool = True       # Master toggle for zero-VRAM anti-jitter tools
+    mask_temporal_ema: float = 0.35       # XSeg mask EMA blend with prev frame (0.0..0.85)
+    temporal_flow_blend: float = 0.22     # DIS Optical Flow deflicker strength (0.0..0.55)
 
     # Restoration (Adaptive stays on fast TRT FP16 GPEN-256 — never traps on CUDA FP32 GFPGAN-512!)
     restorer_mode: str = "adaptive"       # "adaptive" | "gpen256" | "gfpgan512" | "gpen512" | "none"
-    restorer_blend: float = 0.65          # 0.0 = swapped only, 1.0 = full restorer
+    restorer_blend: float = 0.45          # 0.45 = natural pores & avoids GPEN jaw scar / open-eye prior
     adaptive_mid_px: int = 90             # Smooth ramp starts at 90px face width -> full blend at 150px
     adaptive_high_px: int = 9999          # Keep adaptive strictly on fast TRT FP16 GPEN-256
     perceptual_budget: bool = True        # Auto-skip heavy restorer on blurry / fast-moving small faces
 
-    # Realism Pass (zero extra AI models, ~1.5-3 ms on ROI only!)
+    # Realism Pass (zero extra AI models, ~1 ms on GPU!)
     realism_pass: bool = True             # Enable matched grain + relight + motion-blur match
-    relight_strength: float = 0.25        # High-pass local lighting / specular glint transfer (0..1)
-    grain_strength: float = 0.35          # Real camera grain re-injection (0..1.5)
+    relight_strength: float = 0.35        # Low-freq local lighting / specular glint transfer (0..1)
+    grain_strength: float = 0.45          # Real camera grain re-injection (0..1.5)
     match_sharpness: bool = True          # Match swapped face softness to target motion blur
 
-    # Masking & Blending
-    mask_top: float = 0.08                # Top border margin (0.0 .. 0.40)
-    mask_bottom: float = 0.08             # Bottom border margin (0.0 .. 0.40)
+    # Masking & Blending (visually tuned on 4K D:\test-face: zero bangs smudge, zero jaw scar)
+    mask_top: float = 0.26                # Top border margin (0.0 .. 0.40; hides source bangs bleed)
+    mask_bottom: float = 0.13             # Bottom border margin (0.0 .. 0.40; blends natural chin/beard)
     mask_left: float = 0.08               # Left border margin (0.0 .. 0.40)
     mask_right: float = 0.08              # Right border margin (0.0 .. 0.40)
     mask_blur: float = 0.14               # Border Gaussian feather ratio (0.02 .. 0.35)
+    mask_erode: int = 4                   # Mask erosion/dilation px (-20..+20; trims jaw/ear seam)
+    mask_blur_px: int = 15                # Refined mask Gaussian blur px (0..40; seamless edge feather)
     diff_threshold: float = 0.0           # VisoMaster differencing (0.0=off, 0.01..0.35)
     restore_mouth: float = 0.0            # Blend original inner-mouth/teeth back (0.0..1.0)
+    mouth_mask_preserve: bool = False     # Quick toggle preserving target inner mouth/teeth
+    mask_debug_overlay: bool = False      # Preview-only semi-transparent mask tint overlay
     use_xseg_mask: bool = True            # DeepFaceLab XSeg keeps hair/glasses/hands clean
+    xseg_enabled: bool = True             # Alias kept in sync with use_xseg_mask
     xseg_blur: int = 11                   # Gaussian blur kernel (odd) for soft edges
     angle_aware_blend: bool = True        # Gently softens swap on extreme side profiles
     swap_strength: float = 1.0            # Overall alpha (0..1)
-    similarity_threshold: float = 0.0     # 0 = swap largest/tracked face; >0 uses target_lock_embedding
+    actor_lock_enabled: bool = True       # Lock swaps to target actor when embedding is set
+    actor_similarity_threshold: float = 0.45  # Cosine similarity threshold (0.20..0.85)
+    similarity_threshold: float = 0.0     # Legacy threshold (0 = swap largest/tracked face)
     target_lock_embedding: list[float] | None = None  # Optional 512-d normalized ArcFace target lock
 
     # Runtime / VRAM Management
@@ -107,14 +117,18 @@ PRESETS: dict[str, dict] = {
         "roi_tracking": True,
         "smooth_landmarks": True,
         "color_match_lab": True,
-        "color_match_ema": 0.25,
+        "color_match_ema": 0.18,
         "restorer_mode": "adaptive",
-        "restorer_blend": 0.65,
+        "restorer_blend": 0.45,
         "perceptual_budget": True,
         "realism_pass": True,
-        "relight_strength": 0.25,
-        "grain_strength": 0.35,
+        "relight_strength": 0.35,
+        "grain_strength": 0.45,
         "match_sharpness": True,
+        "mask_top": 0.26,
+        "mask_bottom": 0.13,
+        "mask_erode": 4,
+        "mask_blur_px": 15,
         "use_xseg_mask": True,
         "angle_aware_blend": True,
         "swap_strength": 1.0,

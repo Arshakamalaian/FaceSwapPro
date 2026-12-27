@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import shutil
 import subprocess
 import threading
@@ -19,7 +20,204 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from core.session_logger import log_error, log_info
+from core.session_logger import log_error, log_info, log_warning
+
+
+@lru_cache(maxsize=1)
+def get_gpu_adapter_name() -> str:
+    """Detect primary CUDA GPU adapter name safely (Qt-free)."""
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return str(torch.cuda.get_device_name(0))
+    except Exception:
+        pass
+    return "CPU (no CUDA adapter detected)"
+
+
+@lru_cache(maxsize=1)
+def probe_hw_decoders() -> dict[str, bool]:
+    """Probe FFmpeg Intel QSV and NVIDIA NVDEC decoders once per session.
+
+    Uses a lightweight runtime decode probe on an in-memory 1-frame lavfi stream
+    (falls back to `-decoders` check for codec listing) so unavailable runtimes
+    like missing Intel MediaSDK/oneVPL don't report false positives.
+    """
+    ff = find_ffmpeg()
+    caps = {
+        "h264_qsv": False,
+        "hevc_qsv": False,
+        "h264_cuvid": False,
+        "hevc_cuvid": False,
+    }
+    if not ff:
+        return caps
+
+    listed = ""
+    try:
+        r_list = subprocess.run(
+            [ff, "-hide_banner", "-decoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+        listed = r_list.stdout or ""
+    except Exception:
+        listed = ""
+
+    # Runtime probe for QSV and CUDA hwaccel availability by encoding 1 tiny frame -> piping into decoder
+    def _runtime_probe(enc_codec: str, dec_codec: str, hwaccel: str) -> bool:
+        if dec_codec not in listed:
+            return False
+        try:
+            # Generate 1 raw bitstream frame into memory using libx264/libx265 or matching hw encoder
+            gen_cmd = [
+                ff, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=128x128:d=0.04",
+                "-frames:v", "1", "-pix_fmt", "yuv420p",
+                "-c:v", enc_codec,
+                "-f", "hevc" if "hevc" in dec_codec else "h264",
+                "pipe:1",
+            ]
+            gen = subprocess.run(gen_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=5)
+            if gen.returncode != 0 or not gen.stdout:
+                return False
+            dec_cmd = [
+                ff, "-hide_banner", "-loglevel", "error",
+                "-hwaccel", hwaccel,
+                "-c:v", dec_codec,
+                "-f", "hevc" if "hevc" in dec_codec else "h264",
+                "-i", "pipe:0",
+                "-frames:v", "1",
+                "-f", "null", "-",
+            ]
+            dec = subprocess.run(dec_cmd, input=gen.stdout, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            return dec.returncode == 0
+        except Exception:
+            return False
+
+    caps["h264_qsv"] = _runtime_probe("h264_qsv", "h264_qsv", "qsv") or _runtime_probe("libx264", "h264_qsv", "qsv")
+    caps["hevc_qsv"] = _runtime_probe("hevc_qsv", "hevc_qsv", "qsv") or _runtime_probe("libx265", "hevc_qsv", "qsv")
+    caps["h264_cuvid"] = _runtime_probe("h264_nvenc", "h264_cuvid", "cuda") or _runtime_probe("libx264", "h264_cuvid", "cuda")
+    caps["hevc_cuvid"] = _runtime_probe("hevc_nvenc", "hevc_cuvid", "cuda") or _runtime_probe("libx265", "hevc_cuvid", "cuda")
+    log_info(f"HW decoder probe: {caps}")
+    return caps
+
+
+def select_hw_decoder(codec_hint: str | None = None, prefs=None) -> tuple[str | None, str | None, str]:
+    """Select preferred hardware decoder obeying user Preferences.
+
+    Returns (hwaccel, ffmpeg_decoder, human_label), e.g.:
+      ("qsv", "h264_qsv", "QSV")
+      ("cuda", "h264_cuvid", "NVDEC")
+      (None, None, "CPU")
+    """
+    hw_enabled = True if prefs is None else bool(getattr(prefs, "hw_decode_enabled", True))
+    want_qsv = True if prefs is None else bool(getattr(prefs, "hw_decode_intel_qsv", True))
+    want_nvdec = True if prefs is None else bool(getattr(prefs, "hw_decode_nvidia_nvdec", True))
+    if not hw_enabled:
+        return None, None, "CPU"
+
+    caps = probe_hw_decoders()
+    hint = (codec_hint or "").lower()
+    is_hevc = any(k in hint for k in ("hevc", "h265", "hvc1", "hev1"))
+
+    order = (
+        (("qsv", "hevc_qsv", "QSV"), ("cuda", "hevc_cuvid", "NVDEC"))
+        if is_hevc
+        else (("qsv", "h264_qsv", "QSV"), ("cuda", "h264_cuvid", "NVDEC"))
+    )
+    for hwaccel, dec, label in order:
+        if label == "QSV" and not want_qsv:
+            continue
+        if label == "NVDEC" and not want_nvdec:
+            continue
+        if caps.get(dec, False):
+            return hwaccel, dec, label
+    return None, None, "CPU"
+
+
+def detect_video_codec(video_path: str) -> str:
+    """Quickly detect video codec name (e.g. 'h264', 'hevc') using ffmpeg header output."""
+    ff = find_ffmpeg()
+    if not ff or not video_path or not os.path.isfile(video_path):
+        return ""
+    try:
+        r = subprocess.run(
+            [ff, "-hide_banner", "-i", str(video_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+        )
+        txt = (r.stderr or "").lower()
+        for line in txt.splitlines():
+            if "video:" in line:
+                if "hevc" in line or "h265" in line or "hvc1" in line:
+                    return "hevc"
+                if "h264" in line or "avc1" in line:
+                    return "h264"
+                break
+    except Exception:
+        pass
+    return ""
+
+
+def bt709_decode_filter(video_path: str, width: int, height: int) -> list[str]:
+    """Force BT.709 decode matrix for untagged HD sources (prevents BT.601 green shift).
+
+    NOTE: Call ONCE per job (not per chunk) to avoid repeated ffmpeg spawns.
+    """
+    ff = find_ffmpeg()
+    if not ff or min(width, height) < 720:
+        return []
+    try:
+        r = subprocess.run(
+            [ff, "-hide_banner", "-i", str(video_path)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=6,
+        )
+    except Exception:
+        return []
+    line = next((l for l in (r.stderr or "").lower().splitlines() if "video:" in l), "")
+    m = re.search(r"(?:yuv|nv12|p010)[a-z0-9]*\(([^)]*)\)", line)
+    tags = m.group(1) if m else ""
+    if any(t in tags for t in ("bt709", "bt470", "smpte", "bt2020", "fcc")):
+        return []
+    return ["-vf", "scale=in_color_matrix=bt709"]
+
+
+def log_hardware_diagnostics(prefs=None) -> dict[str, object]:
+    """Log GPU adapter, probed decoders/encoders, and active selection at startup."""
+    adapter = get_gpu_adapter_name()
+    dec_caps = probe_hw_decoders()
+    enc_caps = probe_nvenc_caps()
+    _hw, _dec, active_dec = select_hw_decoder("h264", prefs=prefs)
+    want_nvenc = True if prefs is None else bool(getattr(prefs, "hw_encode_nvenc", True))
+    active_enc = "NVENC" if (want_nvenc and enc_caps.get("nvenc_h264")) else "x264"
+    info = {
+        "gpu_adapter": adapter,
+        "decoders": dec_caps,
+        "encoders": enc_caps,
+        "active_decoder": active_dec,
+        "active_encoder": active_enc,
+    }
+    log_info(
+        f"Hardware diagnostics | GPU: {adapter} | Decoder: {active_dec} "
+        f"(QSV={dec_caps.get('h264_qsv') or dec_caps.get('hevc_qsv')}, "
+        f"NVDEC={dec_caps.get('h264_cuvid') or dec_caps.get('hevc_cuvid')}) | "
+        f"Encoder: {active_enc} (NVENC H264={enc_caps.get('nvenc_h264')}, HEVC={enc_caps.get('nvenc_hevc')})"
+    )
+    return info
 
 
 @lru_cache(maxsize=1)
@@ -196,8 +394,12 @@ class BufferedVideoWriter:
                     ff, cand, self.width, self.height, self.fps, self.quality, str(self.temp_path),
                     nvenc_preset=self.nvenc_preset, fps_str=self.fps_str,
                 )
-                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
-                time.sleep(0.08)
+                proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0)
+                # Poll briefly for startup failure instead of sleeping unconditionally 80ms
+                for _ in range(4):
+                    time.sleep(0.015)
+                    if proc.poll() is not None:
+                        break
                 if proc.poll() is None:
                     self._proc = proc
                     self.encoder_label = label
@@ -227,24 +429,33 @@ class BufferedVideoWriter:
                     arr = np.ascontiguousarray(frame, dtype=np.uint8)
                     if arr.shape[1] != self.width or arr.shape[0] != self.height:
                         arr = cv2.resize(arr, (self.width, self.height))
-                    self._proc.stdin.write(arr.tobytes())
+                    self._proc.stdin.write(memoryview(arr).cast("B"))
                 elif self._cv_writer is not None:
                     self._cv_writer.write(frame)
             except Exception as exc:
                 self._error = str(exc)
                 break
 
+    def _put(self, item) -> bool:
+        """Bounded put that exits cleanly if the writer thread died."""
+        while self._thread is not None and self._thread.is_alive():
+            try:
+                self._q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
     def write(self, frame_bgr: np.ndarray) -> None:
-        if self._error:
-            raise RuntimeError(f"Encoder write failed: {self._error}")
-        self._q.put(frame_bgr)
+        if self._error or not self._put(frame_bgr):
+            raise RuntimeError(f"Encoder write failed: {self._error or 'writer thread stopped'}")
 
     def finalize(self, *, source_audio_video: str | None = None, start_time: float = 0.0, stop_time: float | None = None, keep_audio: bool = True, cancel: bool = False) -> Path | None:
         if self._closed:
             return self.final_path if self.final_path.is_file() else None
         self._closed = True
 
-        self._q.put(None)
+        self._put(None)
         if self._thread is not None:
             self._thread.join(timeout=60)
 
@@ -253,8 +464,15 @@ class BufferedVideoWriter:
                 if self._proc.stdin:
                     self._proc.stdin.close()
                 self._proc.wait(timeout=60)
-            except Exception:
-                pass
+            except Exception as exc:
+                if not cancel:
+                    self._error = self._error or f"ffmpeg did not exit cleanly: {exc}"
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            if not cancel and self._proc.returncode not in (0, None):
+                self._error = self._error or f"ffmpeg exit code {self._proc.returncode}"
         if self._stderr_thread is not None:
             self._stderr_thread.join(timeout=2)
         if self._cv_writer is not None:

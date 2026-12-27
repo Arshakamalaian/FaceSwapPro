@@ -11,8 +11,9 @@ logs/
 *.pt
 *.pth
 
-# Local user config (contains local media paths & cached face embedding)
+# Local user config & preferences (contains local media paths & cached face embedding)
 config.json
+config/
 
 # Python / IDE
 __pycache__/

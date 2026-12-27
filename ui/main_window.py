@@ -14,18 +14,20 @@ from __future__ import annotations
 import copy
 import os
 import threading
+import time
 from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QSize, QTimer, Qt, Signal
-from PySide6.QtGui import QIcon, QImage, QKeySequence, QPixmap, QShortcut
+from PySide6.QtCore import QEvent, QSize, QTimer, Qt, Signal
+from PySide6.QtGui import QAction, QIcon, QImage, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -33,6 +35,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QSplitter,
     QTabWidget,
@@ -51,10 +54,12 @@ from config import (
 from core.face_atlas import FaceAtlas
 from core.face_swapper import FaceSwapperEngine
 from core.model_manager import get_vram_usage_mb
+from core.preferences import Preferences, load_preferences, save_preferences
 from core.scene_scan import ScanReport, scan_video
 from ui.contact_sheet_dialog import ContactSheetDialog
 from ui.export_dialog import ExportDialog
 from ui.pipeline_strip import PipelineStripWidget
+from ui.preferences_dialog import PreferencesDialog
 from ui.queue_widget import ExportQueueWidget
 from ui.timeline_widget import EditorTimelineWidget
 
@@ -108,10 +113,15 @@ class MainWindow(QMainWindow):
         self.resize(1420, 890)
 
         self.cfg: AppConfig = load_config()
+        self.prefs: Preferences = load_preferences()
         self._engine: FaceSwapperEngine | None = None
         self._engine_lock = threading.Lock()
         self._source_atlas: FaceAtlas | None = None
         self._last_scan: ScanReport | None = None
+        self._last_vram_ui_update = 0.0
+        self._minimized_paused = False
+        self._panel_frames: dict[str, QFrame] = {}
+        self._active_panel: str = "monitor"
 
         self._cap: cv2.VideoCapture | None = None
         self._video_meta = {"width": 0, "height": 0, "fps": 30.0, "total": 0}
@@ -145,9 +155,12 @@ class MainWindow(QMainWindow):
         self._scan_done.connect(self._on_scan_done)
         self._detect_done.connect(self._on_detect_done)
 
+        self._build_menu_bar()
         self._build_ui()
         self._setup_shortcuts()
+        self._apply_preferences(self.prefs, apply_defaults=False)
         self._apply_swap_to_ui(self.cfg.swap)
+        self._set_active_panel("monitor")
 
         valid_faces = [f for f in self.cfg.last_source_faces if os.path.isfile(f)]
         if not valid_faces and self.cfg.last_source_face and os.path.isfile(self.cfg.last_source_face):
@@ -156,6 +169,43 @@ class MainWindow(QMainWindow):
             self._load_source_faces(valid_faces)
         if self.cfg.last_target_video and os.path.isfile(self.cfg.last_target_video):
             self._load_target_video(self.cfg.last_target_video)
+
+    def _build_menu_bar(self) -> None:
+        mb = self.menuBar()
+        edit_menu = mb.addMenu("&Edit")
+        prefs_act = QAction("&Preferences…", self)
+        prefs_act.setShortcut(QKeySequence("Ctrl+,"))
+        prefs_act.triggered.connect(self._open_preferences_dialog)
+        edit_menu.addAction(prefs_act)
+
+        help_menu = mb.addMenu("&Help")
+        sc_act = QAction("Keyboard &Shortcuts…", self)
+        sc_act.triggered.connect(self._show_shortcuts_popup)
+        help_menu.addAction(sc_act)
+
+    def _register_panel(self, name: str, frame: QFrame) -> None:
+        frame.setProperty("activePanel", "false")
+        self._panel_frames[name] = frame
+        frame.installEventFilter(self)
+
+    def _set_active_panel(self, name: str) -> None:
+        if name == self._active_panel and self._panel_frames.get(name, QFrame()).property("activePanel") == "true":
+            return
+        self._active_panel = name
+        for key, frame in self._panel_frames.items():
+            want = "true" if key == name else "false"
+            if frame.property("activePanel") != want:
+                frame.setProperty("activePanel", want)
+                frame.style().unpolish(frame)
+                frame.style().polish(frame)
+
+    def eventFilter(self, obj, event) -> bool:
+        if event.type() == QEvent.MouseButtonPress:
+            for key, frame in self._panel_frames.items():
+                if obj is frame or (isinstance(obj, QWidget) and frame.isAncestorOf(obj)):
+                    self._set_active_panel(key)
+                    break
+        return super().eventFilter(obj, event)
 
     def _build_ui(self) -> None:
         central = QWidget()
@@ -230,8 +280,10 @@ class MainWindow(QMainWindow):
         hsplit.setHandleWidth(4)
 
         # ---- LEFT: Media Bin ----
-        left_wrap = QWidget()
+        left_wrap = QFrame()
+        left_wrap.setObjectName("mediaBinPanel")
         left_wrap.setMinimumWidth(220)
+        self._register_panel("media", left_wrap)
         left = QVBoxLayout(left_wrap)
         left.setContentsMargins(4, 4, 4, 4)
         left.setSpacing(8)
@@ -275,6 +327,13 @@ class MainWindow(QMainWindow):
         center.setContentsMargins(2, 2, 2, 2)
         center.setSpacing(6)
 
+        mon_frame = QFrame()
+        mon_frame.setObjectName("monitorPanel")
+        self._register_panel("monitor", mon_frame)
+        mon_lay = QVBoxLayout(mon_frame)
+        mon_lay.setContentsMargins(6, 6, 6, 6)
+        mon_lay.setSpacing(5)
+
         mon_hdr = QHBoxLayout()
         mon_title = QLabel("Program Monitor")
         mon_title.setStyleSheet("font-weight:bold; color:#8ab4f8;")
@@ -304,7 +363,7 @@ class MainWindow(QMainWindow):
         mon_hdr.addWidget(self._compare_chk)
         mon_hdr.addStretch()
         mon_hdr.addWidget(self._preview_status)
-        center.addLayout(mon_hdr)
+        mon_lay.addLayout(mon_hdr)
 
         self._preview_lbl = _ClickableMonitorLabel("Load a Source Face & Target Video to start editing")
         self._preview_lbl.setAlignment(Qt.AlignCenter)
@@ -313,7 +372,7 @@ class MainWindow(QMainWindow):
             "background:#0f1014; border:1px solid #30343e; border-radius:6px; color:#8b93a5;"
         )
         self._preview_lbl.video_clicked.connect(self._on_monitor_clicked)
-        center.addWidget(self._preview_lbl, stretch=1)
+        mon_lay.addWidget(self._preview_lbl, stretch=1)
 
         # Compact detected-faces chip row (hidden until Detect Faces runs)
         self._faces_row = QWidget()
@@ -321,15 +380,17 @@ class MainWindow(QMainWindow):
         self._faces_row_lay.setContentsMargins(4, 0, 4, 0)
         self._faces_row_lay.setSpacing(6)
         self._faces_row.setVisible(False)
-        center.addWidget(self._faces_row)
+        mon_lay.addWidget(self._faces_row)
 
         self._pipe_strip = PipelineStripWidget()
         self._pipe_strip.stage_selected.connect(self._on_stage_selected)
-        center.addWidget(self._pipe_strip)
+        mon_lay.addWidget(self._pipe_strip)
+        center.addWidget(mon_frame, stretch=1)
 
         self._timeline = EditorTimelineWidget()
         self._timeline.frame_changed.connect(self._on_timeline_seek)
         self._timeline.play_toggled.connect(self._toggle_play)
+        self._register_panel("timeline", self._timeline)
         center.addWidget(self._timeline)
 
         # ---- RIGHT: Clean 3-Tab Premiere Inspector (Basic | Mask & Realism | Advanced) ----
@@ -402,13 +463,42 @@ class MainWindow(QMainWindow):
         self._diff_spin.setToolTip("VisoMaster Differencing: 0=off; preserves glasses, bangs, and hands.")
         self._mouth_spin = QDoubleSpinBox(); self._mouth_spin.setRange(0.0, 1.0); self._mouth_spin.setSingleStep(0.05)
         self._mouth_spin.setToolTip("Blends original inner-mouth & teeth back onto swapped face.")
+        self._mouth_preserve_chk = QCheckBox("Preserve inner mouth / teeth")
+
+        # VisoMaster-style Occlusion Mask sliders & preview toggles
+        self._erode_slider = QSlider(Qt.Horizontal); self._erode_slider.setRange(-20, 20)
+        self._erode_val = QLabel("0 px"); self._erode_val.setMinimumWidth(42)
+        self._erode_slider.valueChanged.connect(lambda v: self._erode_val.setText(f"{v:+d} px"))
+        erode_row = QHBoxLayout(); erode_row.addWidget(self._erode_slider, 1); erode_row.addWidget(self._erode_val)
+
+        self._blur_px_slider = QSlider(Qt.Horizontal); self._blur_px_slider.setRange(0, 40)
+        self._blur_px_val = QLabel("11 px"); self._blur_px_val.setMinimumWidth(42)
+        self._blur_px_slider.valueChanged.connect(lambda v: self._blur_px_val.setText(f"{v} px"))
+        blur_px_row = QHBoxLayout(); blur_px_row.addWidget(self._blur_px_slider, 1); blur_px_row.addWidget(self._blur_px_val)
+
+        mask_toggles = QHBoxLayout()
+        self._xseg_toggle_btn = QPushButton("XSeg Occlusion")
+        self._xseg_toggle_btn.setCheckable(True)
+        self._xseg_toggle_btn.setChecked(True)
+        self._xseg_toggle_btn.toggled.connect(self._xseg_chk.setChecked)
+        self._xseg_chk.toggled.connect(self._xseg_toggle_btn.setChecked)
+        self._mask_overlay_btn = QPushButton("Mask Overlay Preview")
+        self._mask_overlay_btn.setCheckable(True)
+        self._mask_overlay_btn.setToolTip("Tint the active swap/occlusion mask semi-transparently in preview mode.")
+        mask_toggles.addWidget(self._xseg_toggle_btn)
+        mask_toggles.addWidget(self._mask_overlay_btn)
+
         mf.addRow("Top:", self._mask_top)
         mf.addRow("Bottom:", self._mask_bot)
         mf.addRow("Left:", self._mask_left)
         mf.addRow("Right:", self._mask_right)
-        mf.addRow("Blur:", self._mask_blur)
+        mf.addRow("Border Blur:", self._mask_blur)
+        mf.addRow("Mask Erode:", erode_row)
+        mf.addRow("Mask Blur:", blur_px_row)
         mf.addRow("Differencing:", self._diff_spin)
         mf.addRow("Restore Mouth:", self._mouth_spin)
+        mf.addRow("", self._mouth_preserve_chk)
+        mf.addRow("", mask_toggles)
         ml.addWidget(mbox)
 
         real_box = QGroupBox("Realism Pass (Zero AI)")
@@ -428,6 +518,24 @@ class MainWindow(QMainWindow):
         self._sharp_chk = QCheckBox("Match motion blur / sharpness")
         rf.addRow("", self._sharp_chk)
         ml.addWidget(real_box)
+
+        stab_box = QGroupBox("Anti-Jitter & Temporal Stability (0 MB VRAM)")
+        stf = QFormLayout(stab_box)
+        stf.setLabelAlignment(Qt.AlignRight)
+        self._stab_chk = QCheckBox("Enable Temporal Anti-Jitter")
+        self._stab_chk.setToolTip("XSeg mask EMA + DIS Optical Flow deflicker with occlusion guard.")
+        stf.addRow("", self._stab_chk)
+        self._mask_ema_spin = QDoubleSpinBox()
+        self._mask_ema_spin.setRange(0.0, 0.85)
+        self._mask_ema_spin.setSingleStep(0.05)
+        self._mask_ema_spin.setToolTip("Smooths hair/glasses/jaw mask edges across frames.")
+        stf.addRow("Mask EMA:", self._mask_ema_spin)
+        self._flow_blend_spin = QDoubleSpinBox()
+        self._flow_blend_spin.setRange(0.0, 0.55)
+        self._flow_blend_spin.setSingleStep(0.05)
+        self._flow_blend_spin.setToolTip("Motion-compensated DIS Optical Flow deflicker (auto-zeros on blinks/lips).")
+        stf.addRow("Flow Deflicker:", self._flow_blend_spin)
+        ml.addWidget(stab_box)
         ml.addStretch()
         tab_mask_scroll.setWidget(tab_mask)
         tabs.addTab(tab_mask_scroll, "Mask & Realism")
@@ -441,12 +549,23 @@ class MainWindow(QMainWindow):
         lock_box = QGroupBox("Multi-Face Target Lock")
         lf = QFormLayout(lock_box)
         lf.setLabelAlignment(Qt.AlignRight)
+        self._actor_lock_chk = QCheckBox("Enable Actor / Identity Lock")
+        self._actor_lock_chk.setChecked(True)
         self._lock_status = QLabel("Off (swaps largest face)")
         self._lock_status.setStyleSheet("color:#9aa3b2; font-size:11px;")
         self._sim_spin = QDoubleSpinBox()
-        self._sim_spin.setRange(0.0, 0.90)
+        self._sim_spin.setRange(0.20, 0.85)
         self._sim_spin.setSingleStep(0.05)
-        self._sim_spin.setToolTip("Minimum cosine similarity (0.35 - 0.55 recommended when locked).")
+        self._sim_spin.setValue(0.45)
+        self._sim_spin.setToolTip("Minimum cosine similarity (0.20 - 0.85; 0.45 recommended).")
+        self._sim_slider = QSlider(Qt.Horizontal)
+        self._sim_slider.setRange(20, 85)
+        self._sim_slider.setValue(45)
+        self._sim_slider.valueChanged.connect(lambda v: self._sim_spin.setValue(v / 100.0))
+        self._sim_spin.valueChanged.connect(lambda v: self._sim_slider.setValue(int(round(v * 100))))
+        sim_row = QHBoxLayout()
+        sim_row.addWidget(self._sim_slider, 1)
+        sim_row.addWidget(self._sim_spin)
         lock_row = QHBoxLayout()
         lock_btn = QPushButton("Lock Current Face")
         lock_btn.clicked.connect(self._lock_current_face)
@@ -454,8 +573,9 @@ class MainWindow(QMainWindow):
         clear_lock_btn.clicked.connect(self._clear_face_lock)
         lock_row.addWidget(lock_btn)
         lock_row.addWidget(clear_lock_btn)
+        lf.addRow("", self._actor_lock_chk)
         lf.addRow("Status:", self._lock_status)
-        lf.addRow("Similarity:", self._sim_spin)
+        lf.addRow("Lock Threshold:", sim_row)
         lf.addRow("", lock_row)
         al.addWidget(lock_box)
 
@@ -493,14 +613,17 @@ class MainWindow(QMainWindow):
             "Keyboard Shortcuts",
             "Space — Play / Pause monitor\n"
             "F — Toggle Live Face Swap\n"
+            "M — Toggle marker at playhead\n"
             "I / O — Set Export In / Out point\n"
             "← / → — Step 1 frame\n"
-            "Shift + ← / → — Step 10 frames",
+            "Shift + ← / → — Step 10 frames\n"
+            "Ctrl + , — Open Preferences",
         )
 
     def _setup_shortcuts(self) -> None:
         QShortcut(QKeySequence(Qt.Key_Space), self, self._toggle_play)
         QShortcut(QKeySequence(Qt.Key_F), self, lambda: self._live_swap_btn.toggle())
+        QShortcut(QKeySequence(Qt.Key_M), self, self._timeline.toggle_marker)
         QShortcut(QKeySequence(Qt.Key_I), self, self._timeline.mark_in)
         QShortcut(QKeySequence(Qt.Key_O), self, self._timeline.mark_out)
         QShortcut(QKeySequence(Qt.Key_Left), self, lambda: self._timeline.step(-1))
@@ -513,11 +636,64 @@ class MainWindow(QMainWindow):
             self._restorer_blend, self._relight_spin, self._grain_spin,
             self._mask_top, self._mask_bot, self._mask_left, self._mask_right,
             self._mask_blur, self._diff_spin, self._mouth_spin, self._sim_spin,
+            self._mask_ema_spin, self._flow_blend_spin,
+            self._erode_slider, self._blur_px_slider,
         ):
             w.valueChanged.connect(self._schedule_live_refresh)
         self._restorer_combo.currentIndexChanged.connect(self._schedule_live_refresh)
-        for cb in (self._lab_chk, self._xseg_chk, self._angle_chk, self._real_chk, self._sharp_chk):
+        for cb in (
+            self._lab_chk, self._xseg_chk, self._angle_chk, self._real_chk,
+            self._sharp_chk, self._stab_chk, self._mouth_preserve_chk,
+            self._mask_overlay_btn, self._actor_lock_chk,
+        ):
             cb.toggled.connect(self._schedule_live_refresh)
+
+    def _open_preferences_dialog(self) -> None:
+        dlg = PreferencesDialog(self.prefs, parent=self)
+        if dlg.exec() == PreferencesDialog.Accepted:
+            self.prefs = dlg.result_preferences()
+            save_preferences(self.prefs)
+            self._apply_preferences(self.prefs, apply_defaults=True)
+            self._preview_status.setText("Preferences saved.")
+
+    def _apply_preferences(self, prefs: Preferences, *, apply_defaults: bool = False) -> None:
+        self._timeline.apply_preferences(prefs)
+        if apply_defaults:
+            self.cfg.swap.actor_lock_enabled = prefs.default_actor_lock_enabled
+            self.cfg.swap.actor_similarity_threshold = prefs.default_actor_similarity_threshold
+            self.cfg.swap.use_xseg_mask = prefs.default_xseg_enabled
+            self.cfg.swap.xseg_enabled = prefs.default_xseg_enabled
+            self.cfg.swap.mask_erode = prefs.default_mask_erode
+            self.cfg.swap.mask_blur_px = prefs.default_mask_blur
+            self.cfg.swap.mouth_mask_preserve = prefs.default_mouth_mask_preserve
+            self._apply_swap_to_ui(self.cfg.swap)
+
+    def _update_vram_label(self, *, force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and (now - self._last_vram_ui_update) < 0.125:
+            return
+        self._last_vram_ui_update = now
+        used, tot = get_vram_usage_mb()
+        if tot:
+            self._vram_lbl.setText(f"VRAM: {used} / {tot} MB")
+
+    def changeEvent(self, event) -> None:
+        """Pause live UI pixmap conversions & throttled updates while minimized during export."""
+        if event.type() == QEvent.WindowStateChange:
+            minimized = bool(self.isMinimized())
+            if minimized and not self._minimized_paused:
+                self._minimized_paused = True
+                if self._playing:
+                    self._stop_play()
+                self._live_debounce.stop()
+                if self._queue.has_active_job():
+                    self._queue.set_ui_paused(True)
+            elif not minimized and self._minimized_paused:
+                self._minimized_paused = False
+                self._queue.set_ui_paused(False)
+                self._refresh_preview_display()
+                self._update_vram_label(force=True)
+        super().changeEvent(event)
 
     def _schedule_live_refresh(self, *_args) -> None:
         if self._live_swap_on and self._current_orig_bgr is not None and self._source_atlas is not None:
@@ -660,7 +836,10 @@ class MainWindow(QMainWindow):
                 eng = self._get_engine()
                 vec = eng.extract_raw_arcface(self._current_orig_bgr, kps).tolist()
                 self.cfg.swap.target_lock_embedding = vec
-                self._sim_spin.setValue(0.35)
+                self.cfg.swap.actor_lock_enabled = True
+                self._actor_lock_chk.setChecked(True)
+                self._sim_spin.setValue(max(0.20, min(0.85, float(self.prefs.default_actor_similarity_threshold))))
+                self.cfg.swap.similarity_threshold = float(self._sim_spin.value())
                 self._lock_status.setText(f"Locked to Face #{idx + 1}")
                 self._preview_status.setText(f"Locked target actor: Face #{idx + 1}")
                 save_config(self.cfg)
@@ -691,9 +870,12 @@ class MainWindow(QMainWindow):
 
     def _on_play_tick(self) -> None:
         nxt = self._timeline.current_frame() + 1
-        _in_f, out_f = self._timeline.export_range()
+        in_f, out_f = self._timeline.export_range()
         if nxt > out_f or nxt >= self._video_meta["total"]:
             self._stop_play()
+            if self.prefs.timeline_return_to_start_on_end:
+                self._timeline.set_current_frame(in_f, emit=False)
+                self._show_frame(in_f, use_sequential=False)
             return
         self._timeline.set_current_frame(nxt, emit=False)
         self._show_frame(nxt, use_sequential=True)
@@ -717,14 +899,25 @@ class MainWindow(QMainWindow):
         self._relight_spin.setValue(s.relight_strength)
         self._grain_spin.setValue(s.grain_strength)
         self._sharp_chk.setChecked(s.match_sharpness)
+        self._stab_chk.setChecked(s.temporal_stabilize)
+        self._mask_ema_spin.setValue(s.mask_temporal_ema)
+        self._flow_blend_spin.setValue(s.temporal_flow_blend)
         self._mask_top.setValue(s.mask_top)
         self._mask_bot.setValue(s.mask_bottom)
         self._mask_left.setValue(s.mask_left)
         self._mask_right.setValue(s.mask_right)
         self._mask_blur.setValue(s.mask_blur)
+        self._erode_slider.setValue(int(getattr(s, "mask_erode", 0)))
+        self._blur_px_slider.setValue(int(getattr(s, "mask_blur_px", s.xseg_blur)))
         self._diff_spin.setValue(s.diff_threshold)
         self._mouth_spin.setValue(s.restore_mouth)
-        self._sim_spin.setValue(s.similarity_threshold)
+        self._mouth_preserve_chk.setChecked(bool(getattr(s, "mouth_mask_preserve", False)))
+        self._mask_overlay_btn.setChecked(bool(getattr(s, "mask_debug_overlay", False)))
+        self._actor_lock_chk.setChecked(bool(getattr(s, "actor_lock_enabled", True)))
+        sim_val = float(getattr(s, "actor_similarity_threshold", 0.45))
+        if s.similarity_threshold > 0.0:
+            sim_val = float(s.similarity_threshold)
+        self._sim_spin.setValue(max(0.20, min(0.85, sim_val)))
         self._lock_status.setText("Locked" if s.target_lock_embedding else "Off (swaps largest face)")
 
     def _collect_swap_settings(self) -> SwapSettings:
@@ -736,6 +929,7 @@ class MainWindow(QMainWindow):
         s.smooth_landmarks = self._smooth_chk.isChecked()
         s.color_match_lab = self._lab_chk.isChecked()
         s.use_xseg_mask = self._xseg_chk.isChecked()
+        s.xseg_enabled = self._xseg_chk.isChecked()
         s.angle_aware_blend = self._angle_chk.isChecked()
         s.perceptual_budget = self._percept_chk.isChecked()
         s.use_trt = self._trt_chk.isChecked()
@@ -743,14 +937,23 @@ class MainWindow(QMainWindow):
         s.relight_strength = float(self._relight_spin.value())
         s.grain_strength = float(self._grain_spin.value())
         s.match_sharpness = self._sharp_chk.isChecked()
+        s.temporal_stabilize = self._stab_chk.isChecked()
+        s.mask_temporal_ema = float(self._mask_ema_spin.value())
+        s.temporal_flow_blend = float(self._flow_blend_spin.value())
         s.mask_top = float(self._mask_top.value())
         s.mask_bottom = float(self._mask_bot.value())
         s.mask_left = float(self._mask_left.value())
         s.mask_right = float(self._mask_right.value())
         s.mask_blur = float(self._mask_blur.value())
+        s.mask_erode = int(self._erode_slider.value())
+        s.mask_blur_px = int(self._blur_px_slider.value())
         s.diff_threshold = float(self._diff_spin.value())
         s.restore_mouth = float(self._mouth_spin.value())
-        s.similarity_threshold = float(self._sim_spin.value())
+        s.mouth_mask_preserve = self._mouth_preserve_chk.isChecked()
+        s.mask_debug_overlay = self._mask_overlay_btn.isChecked()
+        s.actor_lock_enabled = self._actor_lock_chk.isChecked()
+        s.actor_similarity_threshold = float(self._sim_spin.value())
+        s.similarity_threshold = float(self._sim_spin.value()) if (s.actor_lock_enabled and s.target_lock_embedding) else 0.0
         return s
 
     def _lock_current_face(self) -> None:
@@ -771,7 +974,7 @@ class MainWindow(QMainWindow):
 
     def _clear_face_lock(self) -> None:
         self.cfg.swap.target_lock_embedding = None
-        self._sim_spin.setValue(0.0)
+        self.cfg.swap.similarity_threshold = 0.0
         self._lock_status.setText("Off (swaps largest face)")
         save_config(self.cfg)
 
@@ -901,7 +1104,7 @@ class MainWindow(QMainWindow):
         self._refresh_preview_display()
 
     def _refresh_preview_display(self) -> None:
-        if self._current_orig_bgr is None:
+        if self._minimized_paused or self._current_orig_bgr is None:
             return
         stage_img = self._current_stages.get(self._active_stage) if self._current_stages else None
         if stage_img is not None and self._active_stage != "final":
@@ -972,9 +1175,7 @@ class MainWindow(QMainWindow):
             if "backends" in meta:
                 self._backend_lbl.setText(meta["backends"])
             self._refresh_preview_display()
-        used, tot = get_vram_usage_mb()
-        if tot:
-            self._vram_lbl.setText(f"VRAM: {used} / {tot} MB")
+        self._update_vram_label()
 
     # ---- Smart Scan & Contact Sheet ----------------------------------------------
 
@@ -996,6 +1197,7 @@ class MainWindow(QMainWindow):
                 report = scan_video(
                     eng, video_path, num_samples=48, detect_score=score,
                     progress_cb=lambda d, t: self._scan_progress.emit(d, t),
+                    prefs=self.prefs,
                 )
                 c = report.counts
                 msg = f"Scan done: {c['green']} green / {c['yellow']} yellow / {c['red']} red"
@@ -1059,6 +1261,8 @@ class MainWindow(QMainWindow):
 
         out_path, exp_cfg = dlg.result_settings()
         swap_cfg = self._collect_swap_settings()
+        # Clear any old debug overlay on export so final video never contains green tint
+        swap_cfg.mask_debug_overlay = False
         swap_cfg.execution_provider = dlg.selected_execution_provider()
         self.cfg.export = exp_cfg
         save_config(self.cfg)
