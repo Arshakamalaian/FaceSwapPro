@@ -11,6 +11,7 @@ Includes all zero-new-AI innovations:
 
 from __future__ import annotations
 
+import copy
 import os
 import threading
 from pathlib import Path
@@ -540,8 +541,10 @@ class MainWindow(QMainWindow):
     def _queue_current_frame_live_swap(self, *, force_full_detect: bool = False) -> None:
         if not self._live_swap_on or self._current_orig_bgr is None or self._source_atlas is None:
             return
+        # Always read Qt widgets on the main GUI thread (never inside a worker thread!).
+        settings = copy.deepcopy(self._collect_swap_settings())
         with self._live_lock:
-            self._live_pending = (self._current_orig_bgr.copy(), force_full_detect)
+            self._live_pending = (self._current_orig_bgr.copy(), force_full_detect, settings)
             if self._live_busy:
                 return
             self._live_busy = True
@@ -554,12 +557,11 @@ class MainWindow(QMainWindow):
                     if item is None:
                         self._live_busy = False
                         return
-                frame, full_det = item
+                frame, full_det, snap_settings = item
                 try:
-                    eng = self._get_engine()
-                    settings = self._collect_swap_settings()
+                    eng = self._get_engine(snap_settings)
                     out, meta = eng.swap_frame(
-                        frame, self._source_atlas, settings, force_full_detect=full_det, capture_stages=True
+                        frame, self._source_atlas, snap_settings, force_full_detect=full_det, capture_stages=True
                     )
                     total_ms = sum(meta.get("timings_ms", {}).values())
                     fps_txt = f"{1000.0 / total_ms:.1f} FPS" if total_ms > 0 else "—"
@@ -581,13 +583,14 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "No Frame", "Load a Target Video first.")
             return
         frame = self._current_orig_bgr.copy()
+        snap_settings = copy.deepcopy(self._collect_swap_settings())
         self._detect_btn.setEnabled(False)
         self._preview_status.setText("Detecting faces…")
 
         def _work() -> None:
             try:
-                eng = self._get_engine()
-                items = eng.detect_frame_faces(frame, score_thresh=self.cfg.swap.detect_score)
+                eng = self._get_engine(snap_settings)
+                items = eng.detect_frame_faces(frame, score_thresh=snap_settings.detect_score)
                 self._detect_done.emit(items, f"Detected {len(items)} face(s) — click a box or chip to lock")
             except Exception as exc:
                 self._detect_done.emit([], f"Detect error: {exc}")
@@ -785,11 +788,15 @@ class MainWindow(QMainWindow):
 
     # ---- Engine (preview / scan only) --------------------------------------------
 
-    def _get_engine(self) -> FaceSwapperEngine:
+    def _get_engine(self, settings: SwapSettings | None = None) -> FaceSwapperEngine:
         with self._engine_lock:
             if self._engine is None:
-                s = self._collect_swap_settings()
-                self._engine = FaceSwapperEngine(use_trt=s.use_trt, vram_budget_mb=s.vram_budget_mb)
+                s = settings if settings is not None else self.cfg.swap
+                self._engine = FaceSwapperEngine(
+                    use_trt=s.use_trt,
+                    vram_budget_mb=s.vram_budget_mb,
+                    execution_provider=s.execution_provider,
+                )
             return self._engine
 
     def _free_preview_vram(self) -> None:
@@ -934,12 +941,12 @@ class MainWindow(QMainWindow):
         self._preview_status.setText("Swapping preview frame…")
         frame = self._current_orig_bgr.copy()
         atlas = self._source_atlas
-        settings = self._collect_swap_settings()
+        settings = copy.deepcopy(self._collect_swap_settings())
         save_config(self.cfg)
 
         def _work():
             try:
-                eng = self._get_engine()
+                eng = self._get_engine(settings)
                 out, meta = eng.swap_frame(frame, atlas, settings, force_full_detect=True, capture_stages=True)
                 msg = (
                     f"face={meta['face_px']}px • {meta['restorer']} • yaw={meta.get('target_yaw', 0):+.2f}"
