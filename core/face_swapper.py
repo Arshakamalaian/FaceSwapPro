@@ -141,6 +141,51 @@ def _create_mouth_restore_mask(size: int, kps_aligned: np.ndarray) -> np.ndarray
     return np.clip(cv2.GaussianBlur(mask, (k, k), 0), 0.0, 1.0)
 
 
+def _refine_mask_edges(mask: np.ndarray, erode_px: int = 0, blur_px: int = 0) -> np.ndarray:
+    """VisoMaster-style mask erosion/dilation (-20..+20 px) and Gaussian blur (0..40 px)."""
+    out = mask
+    e = int(max(-20, min(20, erode_px)))
+    if e != 0:
+        r = abs(e)
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (r * 2 + 1, r * 2 + 1))
+        if e > 0:
+            out = cv2.erode(out, k, iterations=1)
+        else:
+            out = cv2.dilate(out, k, iterations=1)
+    b = int(max(0, min(40, blur_px)))
+    if b >= 1:
+        k_b = b if (b % 2 == 1) else (b + 1)
+        out = cv2.GaussianBlur(out, (k_b, k_b), 0)
+    # Keep a strict zero border ring so WARP_INVERSE/BORDER_REPLICATE never streaks
+    ring = max(3, int(round(min(out.shape[:2]) * 0.015)))
+    out = np.clip(out, 0.0, 1.0).astype(np.float32)
+    out[:ring, :] = 0.0
+    out[-ring:, :] = 0.0
+    out[:, :ring] = 0.0
+    out[:, -ring:] = 0.0
+    return out
+
+
+def _resolve_actor_lock(settings: SwapSettings) -> tuple[np.ndarray | None, float]:
+    """Return normalized lock embedding + threshold if Actor Lock is active."""
+    emb = settings.target_lock_embedding
+    if not emb:
+        return None, 0.0
+    enabled = bool(getattr(settings, "actor_lock_enabled", True))
+    if not enabled:
+        return None, 0.0
+    thresh = float(getattr(settings, "actor_similarity_threshold", 0.45))
+    # Honor explicit legacy override if user tuned similarity_threshold > 0
+    if settings.similarity_threshold > 0.0:
+        thresh = float(settings.similarity_threshold)
+    thresh = max(0.20, min(0.85, thresh))
+    vec = np.asarray(emb, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vec))
+    if norm < 1e-6:
+        return None, 0.0
+    return vec / norm, thresh
+
+
 def _compute_yaw_factor(kps: np.ndarray) -> float:
     asym = abs(estimate_yaw_signed(kps))
     if asym <= 0.25:
@@ -301,7 +346,7 @@ class FaceSwapperEngine:
         dets: list[tuple[np.ndarray, np.ndarray, float]],
         lock_vec: np.ndarray,
         min_sim: float,
-    ) -> tuple[np.ndarray, np.ndarray, float] | None:
+    ) -> tuple[tuple[np.ndarray, np.ndarray, float] | None, float]:
         best = None
         best_sim = -1.0
         for d in dets:
@@ -310,7 +355,7 @@ class FaceSwapperEngine:
             if sim >= min_sim and sim > best_sim:
                 best_sim = sim
                 best = d
-        return best
+        return best, (best_sim if best is not None else -1.0)
 
     # ---- Detection ---------------------------------------------------------------
 
@@ -549,12 +594,12 @@ class FaceSwapperEngine:
 
             detect_mode = "full"
             chosen = None
+            actor_sim = -1.0
+            lock_vec, lock_thresh = _resolve_actor_lock(settings)
             if self.tracker.should_full_detect():
                 dets = self.detect_faces(frame_bgr, score_thresh=settings.detect_score)
-                if settings.target_lock_embedding and settings.similarity_threshold > 0.0 and dets:
-                    lock_vec = np.asarray(settings.target_lock_embedding, dtype=np.float32)
-                    lock_vec /= max(1e-6, float(np.linalg.norm(lock_vec)))
-                    chosen = self._pick_with_target_lock(frame_bgr, dets, lock_vec, float(settings.similarity_threshold))
+                if lock_vec is not None and dets:
+                    chosen, actor_sim = self._pick_with_target_lock(frame_bgr, dets, lock_vec, lock_thresh)
                 else:
                     chosen = self.tracker.pick_best_face(dets)
                 if chosen is not None:
@@ -592,6 +637,8 @@ class FaceSwapperEngine:
                         "restorer": "none",
                         "face_px": 0.0,
                         "yaw_factor": 1.0,
+                        "actor_status": "none",
+                        "actor_sim": round(actor_sim, 3),
                         "timings_ms": {"detect": det_ms},
                     },
                 )
@@ -634,6 +681,10 @@ class FaceSwapperEngine:
                 "orig_work": orig_work,
                 "detect_mode": detect_mode,
                 "det_ms": det_ms,
+                "actor_sim": actor_sim,
+                "lock_active": lock_vec is not None,
+                "lock_thresh": lock_thresh,
+                "is_gap_filled": is_gap_filled,
             })
 
         if not active_items:
@@ -677,12 +728,13 @@ class FaceSwapperEngine:
                 it["swapped_work"] = cv2.addWeighted(restored, a, it["swapped_work"], 1.0 - a, 0.0)
 
         # Stage C2: batched dfl_xseg (group by 256 canvas)
+        use_xseg = bool(settings.use_xseg_mask and getattr(settings, "xseg_enabled", True))
         xseg_outs: dict[int, np.ndarray] = {}
-        if settings.use_xseg_mask:
+        if use_xseg:
             xseg_idxs = list(range(len(active_items)))
             masks = self._run_xseg_mask_batch(
                 [active_items[k]["orig_work"] for k in xseg_idxs],
-                blur_k=settings.xseg_blur,
+                blur_k=int(getattr(settings, "mask_blur_px", settings.xseg_blur)),
                 batch_size=batch_size,
             )
             for k, m in zip(xseg_idxs, masks):
@@ -703,7 +755,7 @@ class FaceSwapperEngine:
             mask = self._get_border_mask(
                 canvas_size, settings.mask_top, settings.mask_bottom, settings.mask_left, settings.mask_right, settings.mask_blur
             ).copy()
-            if settings.use_xseg_mask and k in xseg_outs:
+            if use_xseg and k in xseg_outs:
                 xm = xseg_outs[k]
                 if settings.temporal_stabilize and settings.mask_temporal_ema > 0.0:
                     xm = self.mask_smoother.update(xm, blend_prev=settings.mask_temporal_ema)
@@ -712,10 +764,17 @@ class FaceSwapperEngine:
                 diff = np.mean(np.abs(swapped_work.astype(np.float32) - orig_work.astype(np.float32)), axis=2) / 255.0
                 diff_mask = np.clip(diff / max(0.01, float(settings.diff_threshold)), 0.0, 1.0)
                 mask = mask * cv2.GaussianBlur(diff_mask, (7, 7), 0)
-            if settings.restore_mouth > 0.0:
+            mouth_strength = float(np.clip(settings.restore_mouth, 0.0, 1.0))
+            if getattr(settings, "mouth_mask_preserve", False) and mouth_strength < 0.01:
+                mouth_strength = 0.85
+            if mouth_strength > 0.0:
                 kps_aligned = (it["mat_work"][:, :2] @ kps.T).T + it["mat_work"][:, 2]
                 mouth_m = _create_mouth_restore_mask(canvas_size, kps_aligned)
-                mask = mask * (1.0 - mouth_m * float(np.clip(settings.restore_mouth, 0.0, 1.0)))
+                mask = mask * (1.0 - mouth_m * mouth_strength)
+            erode_px = int(getattr(settings, "mask_erode", 0))
+            blur_px = int(getattr(settings, "mask_blur_px", 0))
+            if erode_px != 0 or blur_px > 0:
+                mask = _refine_mask_edges(mask, erode_px=erode_px, blur_px=blur_px)
 
             if settings.color_match_lab:
                 swapped_work = self._color_match_lab(swapped_work, orig_work, mask, settings.color_match_ema)
@@ -771,6 +830,14 @@ class FaceSwapperEngine:
                 roi = out[y1:y2, x1:x2].astype(np.float32)
                 out[y1:y2, x1:x2] = np.clip(roi * (1.0 - warped_mask) + warped_face.astype(np.float32) * warped_mask + 0.5, 0.0, 255.0).astype(np.uint8)
 
+            sim_val = float(it.get("actor_sim", -1.0))
+            if it.get("is_gap_filled") or abs(target_yaw) > 0.45:
+                actor_status = "borderline"
+            elif it.get("lock_active") and sim_val >= 0.0 and sim_val < float(it.get("lock_thresh", 0.45)) + 0.08:
+                actor_status = "borderline"
+            else:
+                actor_status = "locked"
+
             results[it["idx"]] = (
                 out,
                 {
@@ -780,6 +847,8 @@ class FaceSwapperEngine:
                     "face_px": round(face_px, 1),
                     "yaw_factor": round(yaw_factor, 2),
                     "target_yaw": round(target_yaw, 2),
+                    "actor_status": actor_status,
+                    "actor_sim": round(sim_val, 3),
                     "backends": b_report,
                     "timings_ms": {"detect": it["det_ms"]},
                 },
@@ -938,12 +1007,12 @@ class FaceSwapperEngine:
 
         detect_mode = "full"
         chosen = None
+        actor_sim = -1.0
+        lock_vec, lock_thresh = _resolve_actor_lock(settings)
         if force_full_detect or self.tracker.should_full_detect():
             dets = self.detect_faces(frame_bgr, score_thresh=settings.detect_score)
-            if settings.target_lock_embedding and settings.similarity_threshold > 0.0 and dets:
-                lock_vec = np.asarray(settings.target_lock_embedding, dtype=np.float32)
-                lock_vec /= max(1e-6, float(np.linalg.norm(lock_vec)))
-                chosen = self._pick_with_target_lock(frame_bgr, dets, lock_vec, float(settings.similarity_threshold))
+            if lock_vec is not None and dets:
+                chosen, actor_sim = self._pick_with_target_lock(frame_bgr, dets, lock_vec, lock_thresh)
             else:
                 chosen = self.tracker.pick_best_face(dets)
             # FreeMoCap-style 2-pass head-centered crop refinement for small/wide-shot faces (<120px)
@@ -998,6 +1067,8 @@ class FaceSwapperEngine:
                     "restorer": "none",
                     "face_px": 0.0,
                     "yaw_factor": 1.0,
+                    "actor_status": "none",
+                    "actor_sim": round(actor_sim, 3),
                     "timings_ms": timings,
                     "stages": stages,
                 }
@@ -1018,6 +1089,8 @@ class FaceSwapperEngine:
                     "restorer": "none",
                     "face_px": 0.0,
                     "yaw_factor": 1.0,
+                    "actor_status": "none",
+                    "actor_sim": round(actor_sim, 3),
                     "timings_ms": timings,
                     "stages": stages,
                 }
@@ -1079,7 +1152,8 @@ class FaceSwapperEngine:
         if capture_stages:
             stages["restore"] = swapped_work.copy()
 
-        # 5. VisoMaster 4-Side Border Mask (+ XSeg + Differencing + Inner-Mouth/Teeth preservation)
+        # 5. VisoMaster 4-Side Border Mask (+ XSeg + Differencing + Inner-Mouth/Teeth preservation + Erode/Blur)
+        use_xseg = bool(settings.use_xseg_mask and getattr(settings, "xseg_enabled", True))
         mask = self._get_border_mask(
             canvas_size,
             settings.mask_top,
@@ -1088,9 +1162,9 @@ class FaceSwapperEngine:
             settings.mask_right,
             settings.mask_blur,
         ).copy()
-        if settings.use_xseg_mask:
+        if use_xseg:
             t0 = time.perf_counter()
-            xseg = self._run_xseg_mask(orig_work, blur_k=settings.xseg_blur)
+            xseg = self._run_xseg_mask(orig_work, blur_k=int(getattr(settings, "mask_blur_px", settings.xseg_blur)))
             if settings.temporal_stabilize and not force_full_detect and settings.mask_temporal_ema > 0.0:
                 xseg = self.mask_smoother.update(xseg, blend_prev=settings.mask_temporal_ema)
             mask = mask * xseg
@@ -1101,10 +1175,17 @@ class FaceSwapperEngine:
             diff_mask = np.clip(diff / max(0.01, float(settings.diff_threshold)), 0.0, 1.0)
             diff_mask = cv2.GaussianBlur(diff_mask, (7, 7), 0)
             mask = mask * diff_mask
-        if settings.restore_mouth > 0.0:
+        mouth_strength = float(np.clip(settings.restore_mouth, 0.0, 1.0))
+        if getattr(settings, "mouth_mask_preserve", False) and mouth_strength < 0.01:
+            mouth_strength = 0.85
+        if mouth_strength > 0.0:
             kps_aligned = (mat_work[:, :2] @ kps.T).T + mat_work[:, 2]
             mouth_m = _create_mouth_restore_mask(canvas_size, kps_aligned)
-            mask = mask * (1.0 - mouth_m * float(np.clip(settings.restore_mouth, 0.0, 1.0)))
+            mask = mask * (1.0 - mouth_m * mouth_strength)
+        erode_px = int(getattr(settings, "mask_erode", 0))
+        blur_px = int(getattr(settings, "mask_blur_px", 0))
+        if erode_px != 0 or blur_px > 0:
+            mask = _refine_mask_edges(mask, erode_px=erode_px, blur_px=blur_px)
         if capture_stages:
             stages["xseg"] = cv2.cvtColor((mask * 255.0).astype(np.uint8), cv2.COLOR_GRAY2BGR)
 
@@ -1187,10 +1268,23 @@ class FaceSwapperEngine:
         out = frame_bgr if in_place else frame_bgr.copy()
         roi = out[y1:y2, x1:x2].astype(np.float32)
         blended = roi * (1.0 - warped_mask) + warped_face.astype(np.float32) * warped_mask
+        if capture_stages and getattr(settings, "mask_debug_overlay", False):
+            # VisoMaster-style semi-transparent mask tint overlay for edge tuning (preview only)
+            tint = np.zeros_like(blended)
+            tint[..., 1] = 220.0  # green tint for active swap mask
+            tint[..., 0] = 60.0
+            blended = blended * (1.0 - warped_mask * 0.42) + tint * (warped_mask * 0.42)
         out[y1:y2, x1:x2] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
         timings["paste"] = (time.perf_counter() - t0) * 1000.0
         if capture_stages:
             stages["final"] = out
+
+        if is_gap_filled or abs(target_yaw) > 0.45:
+            actor_status = "borderline"
+        elif lock_vec is not None and actor_sim >= 0.0 and actor_sim < (lock_thresh + 0.08):
+            actor_status = "borderline"
+        else:
+            actor_status = "locked"
 
         return out, {
             "found": True,
@@ -1199,6 +1293,8 @@ class FaceSwapperEngine:
             "face_px": round(face_px, 1),
             "yaw_factor": round(yaw_factor, 2),
             "target_yaw": round(target_yaw, 2),
+            "actor_status": actor_status,
+            "actor_sim": round(actor_sim, 3),
             "backends": self.models.backend_report(),
             "timings_ms": timings,
             "stages": stages,

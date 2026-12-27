@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +114,9 @@ class ExportQueueWidget(QFrame):
         self._rows: dict[str, _JobRow] = {}
         self._active_handle: ExportJobHandle | None = None
         self._active_job: QueuedJob | None = None
+        self._ui_paused = False
+        self._last_ui_update = 0.0
+        self._pending_progress: tuple[_JobRow, dict] | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 6, 10, 6)
@@ -145,9 +149,35 @@ class ExportQueueWidget(QFrame):
         outer.addWidget(scroll, stretch=1)
 
         self._poll_timer = QTimer(self)
-        self._poll_timer.setInterval(80)
+        self._poll_timer.setInterval(125)  # max 8 Hz polling (craft-launcher discipline)
         self._poll_timer.timeout.connect(self._poll_active)
         self._poll_timer.start()
+
+    def set_ui_paused(self, paused: bool) -> None:
+        """Pause non-essential UI progress repaints while main window is minimized."""
+        self._ui_paused = bool(paused)
+        if not self._ui_paused and self._pending_progress is not None:
+            row, ev = self._pending_progress
+            self._pending_progress = None
+            self._apply_progress_to_row(row, ev)
+
+    def has_active_job(self) -> bool:
+        return self._active_handle is not None and self._active_job is not None
+
+    def _apply_progress_to_row(self, row: _JobRow, ev: dict) -> None:
+        done = int(ev.get("done", 0))
+        total = max(1, int(ev.get("total", 1)))
+        pct = min(100, int(round(done / total * 100)))
+        fps = float(ev.get("fps", 0.0))
+        eta = _fmt_eta(float(ev.get("eta", 0.0)))
+        rest = ev.get("restorer", "none")
+        dmode = ev.get("detect_mode", "full")
+        vram = int(ev.get("vram_mb", 0))
+        row.bar.setRange(0, 100)
+        row.bar.setValue(pct)
+        row.stats.setText(
+            f"frame {done}/{total}  •  {fps:.1f} fps  •  ETA {eta}  •  {dmode}/{rest}  •  VRAM {vram} MB"
+        )
 
     def enqueue(
         self,
@@ -224,19 +254,18 @@ class ExportQueueWidget(QFrame):
                 row.pause_btn.setText("Pause")
                 row.stats.setText(f"0 / {ev.get('total', 0)} frames")
             elif etype == "progress":
+                if self._ui_paused:
+                    self._pending_progress = (row, ev)
+                    continue
+                now = time.monotonic()
                 done = int(ev.get("done", 0))
                 total = max(1, int(ev.get("total", 1)))
-                pct = min(100, int(round(done / total * 100)))
-                fps = float(ev.get("fps", 0.0))
-                eta = _fmt_eta(float(ev.get("eta", 0.0)))
-                rest = ev.get("restorer", "none")
-                dmode = ev.get("detect_mode", "full")
-                vram = int(ev.get("vram_mb", 0))
-                row.bar.setRange(0, 100)
-                row.bar.setValue(pct)
-                row.stats.setText(
-                    f"frame {done}/{total}  •  {fps:.1f} fps  •  ETA {eta}  •  {dmode}/{rest}  •  VRAM {vram} MB"
-                )
+                # Throttle progress bar & telemetry repaints to max 8 Hz (125 ms)
+                if (now - self._last_ui_update) >= 0.125 or done >= total:
+                    self._last_ui_update = now
+                    self._apply_progress_to_row(row, ev)
+                else:
+                    self._pending_progress = (row, ev)
             elif etype == "finished":
                 ok = bool(ev.get("ok"))
                 canceled = bool(ev.get("canceled"))

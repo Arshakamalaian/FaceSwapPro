@@ -16,6 +16,8 @@ Key improvements over legacy Rope:
 from __future__ import annotations
 
 from contextlib import contextmanager
+import hashlib
+import json
 import os
 import time
 from pathlib import Path
@@ -89,6 +91,60 @@ def get_vram_usage_mb() -> tuple[int, int]:
     except Exception:
         pass
     return 0, 0
+
+
+_VERIFIED_MODELS: set[str] = set()
+
+
+def verify_model_integrity(model_path: Path, manifest_path: Path | None = None) -> tuple[bool, str]:
+    """Lightweight pre-TRT integrity check: non-zero size, ONNX header sanity, optional SHA-256.
+
+    If `models_manifest.json` exists alongside the model (or at `manifest_path`),
+    compares the file's SHA-256 digest against the manifest entry.
+    """
+    p = Path(model_path)
+    if not p.is_file():
+        return False, f"Missing model file: {p}"
+    try:
+        size = p.stat().st_size
+    except OSError as exc:
+        return False, f"Unreadable model file {p.name}: {exc}"
+    if size < 1024:
+        return False, f"Model file {p.name} is suspiciously small ({size} bytes)"
+
+    # Lightweight ONNX header sanity check (protobuf wire bytes; reject HTML/blank zeros)
+    try:
+        with p.open("rb") as fh:
+            head = fh.read(64)
+        if not head or all(b == 0 for b in head):
+            return False, f"Model file {p.name} header is all zeros (corrupted)"
+        head_low = head.lstrip().lower()
+        if head_low.startswith((b"<!doctype", b"<html", b"version https://git-lfs")):
+            return False, f"Model file {p.name} appears to be a text/pointer file, not ONNX weights"
+    except OSError as exc:
+        return False, f"Failed reading header of {p.name}: {exc}"
+
+    mp = manifest_path or (p.parent / "models_manifest.json")
+    if mp.is_file():
+        try:
+            manifest = json.loads(mp.read_text(encoding="utf-8"))
+            expected = manifest.get(p.name) if isinstance(manifest, dict) else None
+            if isinstance(expected, str) and len(expected) == 64:
+                h = hashlib.sha256()
+                with p.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                actual = h.hexdigest()
+                if actual.lower() != expected.lower():
+                    return False, f"SHA-256 mismatch for {p.name}: expected {expected[:12]}…, got {actual[:12]}…"
+                return True, f"SHA-256 OK ({p.name})"
+        except Exception as exc:
+            log_warning(f"Could not verify models_manifest.json for {p.name}: {exc}")
+
+    return True, f"Header OK ({p.name}, {size // (1024 * 1024)} MB)"
 
 
 class ModelManager:
@@ -263,6 +319,14 @@ class ModelManager:
 
         self._evict_if_over_budget(keep_key=sess_key)
         model_path = self._model_path(key)
+        mp_key = str(model_path.resolve())
+        if mp_key not in _VERIFIED_MODELS:
+            ok, msg = verify_model_integrity(model_path)
+            if ok:
+                _VERIFIED_MODELS.add(mp_key)
+                log_info(f"Model integrity check passed: {msg}")
+            else:
+                log_warning(f"Model integrity warning before session init: {msg}")
         opts = self._make_session_options()
 
         ep = (self.execution_provider or "auto").lower()

@@ -20,6 +20,8 @@ import numpy as np
 
 from core.face_swapper import FaceSwapperEngine
 from core.realism import compute_sharpness, estimate_yaw_signed
+from core.session_logger import log_info
+from core.video_exporter import detect_video_codec, select_hw_decoder
 
 
 @dataclass
@@ -31,6 +33,7 @@ class ScanSample:
     brightness: float
     sharpness: float
     score: float
+    actor_status: str = "none"  # "locked" | "borderline" | "none"
 
 
 @dataclass
@@ -57,8 +60,12 @@ def scan_video(
     num_samples: int = 60,
     detect_score: float = 0.45,
     progress_cb: Callable[[int, int], None] | None = None,
+    prefs=None,
 ) -> ScanReport:
     """Scan representative frames across `video_path` quickly."""
+    codec_hint = detect_video_codec(video_path)
+    _hw, _dec, dec_label = select_hw_decoder(codec_hint, prefs=prefs)
+    log_info(f"Scene scan started: {video_path} (codec={codec_hint or 'unknown'}, preferred_hw_dec={dec_label})")
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         raise RuntimeError(f"Could not open video for scanning: {video_path}")
@@ -99,10 +106,12 @@ def scan_video(
 
                 if fw >= 140 and yaw_abs <= 0.35 and 40 <= bright <= 220 and sharp >= 40:
                     status = "green"
+                    actor_st = "locked"
                 else:
                     status = "yellow"
+                    actor_st = "borderline"
 
-                s = ScanSample(int(f_idx), status, fw, yaw_abs, bright, sharp, float(sc))
+                s = ScanSample(int(f_idx), status, fw, yaw_abs, bright, sharp, float(sc), actor_status=actor_st)
                 samples.append(s)
                 valid_frames.append(s)
                 counts[status] += 1

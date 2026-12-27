@@ -28,10 +28,12 @@ import cv2
 import numpy as np
 
 from config import CHUNKS_CACHE_DIR, ExportSettings, SwapSettings
+from core.cache_manager import enforce_cache_policy
 from core.face_swapper import FaceSwapperEngine
 from core.model_manager import get_vram_usage_mb
+from core.preferences import load_preferences
 from core.session_logger import log_error, log_info
-from core.video_exporter import BufferedVideoWriter, find_ffmpeg
+from core.video_exporter import BufferedVideoWriter, detect_video_codec, find_ffmpeg, probe_hw_decoders
 
 
 class ExportRateTracker:
@@ -73,7 +75,7 @@ class ExportRateTracker:
         }
 
 
-def _job_chunk_dir(source_faces: list[str], target_video: str, start_f: int, end_f: int, swap_dict: dict, exp_dict: dict) -> Path:
+def _job_chunk_dir(source_faces: list[str], target_video: str, start_f: int, end_f: int, swap_dict: dict, exp_dict: dict, chunks_root: Path | None = None) -> Path:
     key_obj = {
         "faces": [str(Path(f).resolve()) for f in source_faces],
         "video": str(Path(target_video).resolve()),
@@ -87,7 +89,8 @@ def _job_chunk_dir(source_faces: list[str], target_video: str, start_f: int, end
         "chunk_frames": exp_dict.get("chunk_frames", 300),
     }
     digest = hashlib.sha256(json.dumps(key_obj, sort_keys=True).encode("utf-8")).hexdigest()[:16]
-    return CHUNKS_CACHE_DIR / digest
+    root = chunks_root if chunks_root is not None else CHUNKS_CACHE_DIR
+    return root / digest
 
 
 def _concat_chunks_and_mux(
@@ -135,30 +138,68 @@ def _concat_chunks_and_mux(
     return output_path
 
 
-class _NvdecFrameReader:
-    """Optional FFmpeg NVDEC (h264_cuvid / hevc_cuvid) sequential reader.
+class _HwFrameReader:
+    """Hybrid FFmpeg hardware decode reader (Intel QSV preferred, NVDEC fallback).
 
-    Falls back silently to `cv2.VideoCapture` if the codec is unsupported or
-    NVDEC fails to open on this machine.
+    Preserves 2-stage hybrid accurate seeking (`-ss` before `-i` + fine seek)
+    so chunk seams never drift, and falls back silently to `cv2.VideoCapture`
+    when hardware decoding is disabled or unsupported (e.g., 10-bit 4:2:2).
     """
 
-    def __init__(self, video_path: str, start_frame: int, num_frames: int, width: int, height: int, fps: float):
+    def __init__(
+        self,
+        video_path: str,
+        start_frame: int,
+        num_frames: int,
+        width: int,
+        height: int,
+        fps: float,
+        prefs=None,
+    ):
         self._proc: subprocess.Popen | None = None
         self._frame_bytes = width * height * 3
         self._w = width
         self._h = height
         self._ok = False
+        self.decoder_label = "CPU"
 
+        if prefs is not None and not getattr(prefs, "hw_decode_enabled", True):
+            return
         ff = find_ffmpeg()
         if not ff or self._frame_bytes <= 0:
             return
+
+        caps = probe_hw_decoders()
+        codec_hint = detect_video_codec(video_path)
+        is_hevc = codec_hint == "hevc"
+        want_qsv = True if prefs is None else bool(getattr(prefs, "hw_decode_intel_qsv", True))
+        want_nvdec = True if prefs is None else bool(getattr(prefs, "hw_decode_nvidia_nvdec", True))
+
+        candidates: list[tuple[str, str, str]] = []
+        if is_hevc:
+            if want_qsv and caps.get("hevc_qsv"):
+                candidates.append(("qsv", "hevc_qsv", "QSV"))
+            if want_nvdec and caps.get("hevc_cuvid"):
+                candidates.append(("cuda", "hevc_cuvid", "NVDEC"))
+        else:
+            if want_qsv and caps.get("h264_qsv"):
+                candidates.append(("qsv", "h264_qsv", "QSV"))
+            if want_nvdec and caps.get("h264_cuvid"):
+                candidates.append(("cuda", "h264_cuvid", "NVDEC"))
+            # Also probe alternate codec if container header detection was empty
+            if not codec_hint:
+                if want_qsv and caps.get("hevc_qsv"):
+                    candidates.append(("qsv", "hevc_qsv", "QSV"))
+                if want_nvdec and caps.get("hevc_cuvid"):
+                    candidates.append(("cuda", "hevc_cuvid", "NVDEC"))
+
         start_sec = max(0.0, float(start_frame) / max(fps, 1e-3))
         fast_seek = max(0.0, start_sec - 2.0) if start_sec > 2.0 else 0.0
         precise_seek = max(0.0, start_sec - fast_seek)
-        for dec in ("h264_cuvid", "hevc_cuvid"):
+        for hwaccel, dec, label in candidates:
             cmd = [
                 ff, "-hide_banner", "-loglevel", "error",
-                "-hwaccel", "cuda", "-c:v", dec,
+                "-hwaccel", hwaccel, "-c:v", dec,
             ]
             if fast_seek > 0.0:
                 cmd += ["-ss", f"{fast_seek:.6f}"]
@@ -178,7 +219,8 @@ class _NvdecFrameReader:
                     self._proc = proc
                     self._first = np.frombuffer(raw, dtype=np.uint8).reshape((height, width, 3)).copy()
                     self._ok = True
-                    log_info(f"NVDEC decode active: {dec} ({width}x{height} from frame {start_frame})")
+                    self.decoder_label = label
+                    log_info(f"HW decode active: {label}/{dec} ({width}x{height} from frame {start_frame})")
                     return
                 if proc.stdout:
                     proc.stdout.close()
@@ -226,6 +268,10 @@ class _NvdecFrameReader:
         self._ok = False
 
 
+# Backwards-compatible alias
+_NvdecFrameReader = _HwFrameReader
+
+
 def _process_segment(
     engine: FaceSwapperEngine,
     atlas,
@@ -246,14 +292,15 @@ def _process_segment(
     pause_event: mp.Event | None = None,
     preroll_frames: int = 12,
     video_path: str | None = None,
+    prefs=None,
 ) -> tuple[bool, int, str]:
     # Non-encoded pre-roll warm-up prevents tracker / OneEuro / LAB EMA pops at chunk seams!
     roll_start = max(0, seg_start - preroll_frames) if seg_start > 0 else 0
     total_read = max(1, seg_end - roll_start + 1)
 
-    nvdec: _NvdecFrameReader | None = None
+    nvdec: _HwFrameReader | None = None
     if video_path:
-        nvdec = _NvdecFrameReader(video_path, roll_start, total_read, width, height, fps)
+        nvdec = _HwFrameReader(video_path, roll_start, total_read, width, height, fps, prefs=prefs)
         if not nvdec.active:
             nvdec = None
     if nvdec is None:
@@ -385,6 +432,9 @@ def export_worker_main(
         faces = [source_face_paths] if isinstance(source_face_paths, str) else list(source_face_paths)
         swap_cfg = SwapSettings(**swap_dict)
         exp_cfg = ExportSettings(**export_dict)
+        prefs = load_preferences()
+        if not prefs.hw_encode_nvenc and exp_cfg.encoder in ("nvenc_h264", "nvenc_hevc"):
+            exp_cfg.encoder = "x264_cpu"
 
         emit({"type": "status", "stage": "Loading models & Face Atlas…"})
         log_info(f"Worker start job={job_id} video={target_video_path} ep={swap_cfg.execution_provider}")
@@ -424,7 +474,8 @@ def export_worker_main(
             chunk_size = max(60, int(exp_cfg.chunk_frames))
 
             if use_chunks:
-                chunk_dir = _job_chunk_dir(faces, target_video_path, start_f, end_f, swap_dict, export_dict)
+                chunks_root = Path(prefs.cache_dir) / "chunks"
+                chunk_dir = _job_chunk_dir(faces, target_video_path, start_f, end_f, swap_dict, export_dict, chunks_root=chunks_root)
                 chunk_dir.mkdir(parents=True, exist_ok=True)
                 segments = [(s, min(end_f, s + chunk_size - 1)) for s in range(start_f, end_f + 1, chunk_size)]
             else:
@@ -496,6 +547,7 @@ def export_worker_main(
                     swap_cfg, exp_cfg, cancel_event, _on_frame,
                     pause_event=pause_event,
                     video_path=target_video_path,
+                    prefs=prefs,
                 )
                 if not completed:
                     emit({
@@ -532,6 +584,12 @@ def export_worker_main(
                             cf.unlink()
                         except OSError:
                             pass
+
+            # Enforce portable media cache policy after export completion (never touches trt_cache/models)
+            try:
+                enforce_cache_policy(prefs)
+            except Exception:
+                pass
 
             emit({
                 "type": "finished",

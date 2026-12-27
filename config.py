@@ -60,13 +60,20 @@ class SwapSettings:
     mask_left: float = 0.08               # Left border margin (0.0 .. 0.40)
     mask_right: float = 0.08              # Right border margin (0.0 .. 0.40)
     mask_blur: float = 0.14               # Border Gaussian feather ratio (0.02 .. 0.35)
+    mask_erode: int = 0                   # Mask erosion/dilation px (-20..+20; positive erodes)
+    mask_blur_px: int = 11                # Refined mask Gaussian blur px (0..40)
     diff_threshold: float = 0.0           # VisoMaster differencing (0.0=off, 0.01..0.35)
     restore_mouth: float = 0.0            # Blend original inner-mouth/teeth back (0.0..1.0)
+    mouth_mask_preserve: bool = False     # Quick toggle preserving target inner mouth/teeth
+    mask_debug_overlay: bool = False      # Preview-only semi-transparent mask tint overlay
     use_xseg_mask: bool = True            # DeepFaceLab XSeg keeps hair/glasses/hands clean
+    xseg_enabled: bool = True             # Alias kept in sync with use_xseg_mask
     xseg_blur: int = 11                   # Gaussian blur kernel (odd) for soft edges
     angle_aware_blend: bool = True        # Gently softens swap on extreme side profiles
     swap_strength: float = 1.0            # Overall alpha (0..1)
-    similarity_threshold: float = 0.0     # 0 = swap largest/tracked face; >0 uses target_lock_embedding
+    actor_lock_enabled: bool = True       # Lock swaps to target actor when embedding is set
+    actor_similarity_threshold: float = 0.45  # Cosine similarity threshold (0.20..0.85)
+    similarity_threshold: float = 0.0     # Legacy threshold (0 = swap largest/tracked face)
     target_lock_embedding: list[float] | None = None  # Optional 512-d normalized ArcFace target lock
 
     # Runtime / VRAM Management
